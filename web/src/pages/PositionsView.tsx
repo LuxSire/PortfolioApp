@@ -5,7 +5,6 @@ import { earningsUrgencyClass } from '../earnings'
 import { getSectorGroup, sectorGroupLabel } from '../sectorGroups'
 import { getSectorIcon } from '../sectorIcons'
 import { IB_STREAM_URL } from '../ibStream'
-import { daysToNextEarnings, expectedReturnOverDays } from '../repricing'
 import { useCashEquivalents } from '../nonEquityHoldings'
 import { avgInsiderScore, avgNewsSentiment, fmtNum, fmtPct as fmtPctFactor, rankTo100, ratingClass, toNum } from '../screenerFactors'
 import { assetPnlClass, rangeClass } from '../colorRules'
@@ -48,13 +47,13 @@ const RF = 0
 // track). Constants copied from RecommendationsView.tsx -- keep in sync by
 // hand, same as every other cross-file duplicated constant in this app
 // (ENTRY_SECTOR_NET_LIMIT and friends).
-const GATE_TREND_NO_BUY = 25
-const GATE_TREND_NO_SELL = 75
+const GATE_TREND_NO_BUY = 20
+const GATE_TREND_NO_SELL = 80
 const GATE_EARNINGS_BLOCK_DAYS = 7
 const GATE_VOL_MIN_ANNUALIZED = 0.05
 const GATE_SHORT_GROWTH_CEILING = 0.1
 
-function heldPositionBlocked(
+function heldPositionBlockedReason(
   rating: string | null,
   side: 'Long' | 'Short',
   trend: number | null,
@@ -64,18 +63,28 @@ function heldPositionBlocked(
   revenueGrowth: number | null,
   eulerRevGrowth1y: number | null,
   now: number
-): boolean {
-  if (side === 'Long' ? rating !== 'Strong Buy' : rating !== 'Strong Sell') return false
+): string | null {
+  if (side === 'Long' ? rating !== 'Strong Buy' : rating !== 'Strong Sell') return null
   if (typeof trend === 'number' && Number.isFinite(trend)) {
-    if (side === 'Long' ? trend < GATE_TREND_NO_BUY : trend > GATE_TREND_NO_SELL) return true
+    if (side === 'Long' ? trend < GATE_TREND_NO_BUY : trend > GATE_TREND_NO_SELL) {
+      return `Trend ${trend.toFixed(0)}`
+    }
   }
   if (earningsTimestampStart !== null) {
     const daysAway = (earningsTimestampStart * 1000 - now) / 86400000
-    if (daysAway > 0 && daysAway <= GATE_EARNINGS_BLOCK_DAYS) return true
+    if (daysAway > 0 && daysAway <= GATE_EARNINGS_BLOCK_DAYS) {
+      return `Earnings in ${daysAway < 1 ? '<1' : Math.ceil(daysAway)}d`
+    }
   }
-  if (priceVolAnnualized !== null && priceVolAnnualized < GATE_VOL_MIN_ANNUALIZED) return true
-  if (side === 'Long' && simReturn !== null && simReturn < 0) return true
-  if (side === 'Short' && simReturn !== null && simReturn > 0) return true
+  if (priceVolAnnualized !== null && priceVolAnnualized < GATE_VOL_MIN_ANNUALIZED) {
+    return `Low vol ${(priceVolAnnualized * 100).toFixed(1)}%`
+  }
+  if (side === 'Long' && simReturn !== null && simReturn < 0) {
+    return `Sim return ${(simReturn * 100).toFixed(1)}%`
+  }
+  if (side === 'Short' && simReturn !== null && simReturn > 0) {
+    return `Sim return +${(simReturn * 100).toFixed(1)}%`
+  }
   if (
     side === 'Short' &&
     revenueGrowth !== null &&
@@ -83,9 +92,9 @@ function heldPositionBlocked(
     revenueGrowth > GATE_SHORT_GROWTH_CEILING &&
     eulerRevGrowth1y > GATE_SHORT_GROWTH_CEILING
   ) {
-    return true
+    return `Growth too high`
   }
-  return false
+  return null
 }
 
 // This table's own leading columns, followed by the shared factor-columns
@@ -816,9 +825,9 @@ export default function PositionsView() {
         (shares !== null && ibPrice !== null && referencePrice !== null
           ? ibPrice * shares - referencePrice * (shares - todayQty) - todayValue
           : null)
-      const blocked =
+      const blockedReason =
         shares !== null && shares !== 0
-          ? heldPositionBlocked(
+          ? heldPositionBlockedReason(
               info?.rating ?? null,
               shares > 0 ? 'Long' : 'Short',
               info?.trend ?? null,
@@ -829,7 +838,8 @@ export default function PositionsView() {
               info?.eulerRevGrowth1y ?? null,
               Date.now()
             )
-          : false
+          : null
+      const blocked = blockedReason !== null
       return {
         ticker,
         name: info?.name || ticker,
@@ -852,6 +862,7 @@ export default function PositionsView() {
         upd: info?.upd ?? null,
         rating: info?.rating ?? null,
         blocked,
+        blockedReason,
         // Screener factor columns (see screenerFactors.js) — feeds the
         // value-weighted Long/Short portfolio-factors table below only;
         // nothing else in this component reads these.
@@ -1152,28 +1163,23 @@ export default function PositionsView() {
   // optional factor across this app already follows; uncovered/uninvested
   // dollars implicitly contribute 0 to the sum, same as idle cash itself
   // would.
-  // Timing (explicit instruction, see repricing.ts): the simulated gap is repriced over 6
-  // quarterly earnings dates, the first (the stock's next one) carrying 1/3 of it, so the
-  // figure used here is the part realized within the next 12 months; rawGapReturn is
-  // the same book at the full, undated gap.
-  const { expectedReturn, rawGapReturn, coveredValue } = useMemo(() => {
+  // Explicit instruction: the timing/repricing gap (see repricing.ts) is gone --
+  // forecastReturn itself is taken straight as the 12-month expectation now, no
+  // quarterly-earnings-event schedule reshaping it first.
+  const { expectedReturn, coveredValue } = useMemo(() => {
     let weightedReturn = 0
-    let weightedGap = 0
     let covered = 0
     for (const r of bookRows) {
       if (!r.shares || !r.value) continue
       const fr = tickerForecast[r.ticker]
       if (fr === null || fr === undefined) continue
-      const year = expectedReturnOverDays(fr, daysToNextEarnings(r.ern))
       const sign = r.shares >= 0 ? 1 : -1
       const weight = Math.abs(r.value)
-      weightedReturn += sign * year * weight
-      weightedGap += sign * fr * weight
+      weightedReturn += sign * fr * weight
       covered += weight
     }
     return {
       expectedReturn: netLiq ? weightedReturn / netLiq : null,
-      rawGapReturn: netLiq ? weightedGap / netLiq : null,
       coveredValue: covered,
     }
   }, [bookRows, tickerForecast, netLiq])
@@ -1332,13 +1338,12 @@ export default function PositionsView() {
                 className="stat"
                 title={
                   coveredValue > 0
-                    ? `Part of the simulated gap realized within the next 12 months: 6 quarterly earnings dates, the first (each stock's next) carrying 1/3 of it, the other five 2/15 each. Σ(that × |value|) / NetLiquidation, sign-flipped for shorts; the undated gap would be ${fmtPct(rawGapReturn)} — weighted against the WHOLE account rather than just invested capital (idle cash and uncovered positions implicitly contribute 0) — priced from ${fmtMoney(coveredValue)} of ${fmtMoney(grossValue)} gross exposure with simulation coverage`
+                    ? `Σ(forecastReturn × |value|) / NetLiquidation, sign-flipped for shorts — weighted against the WHOLE account rather than just invested capital (idle cash and uncovered positions implicitly contribute 0) — priced from ${fmtMoney(coveredValue)} of ${fmtMoney(grossValue)} gross exposure with simulation coverage`
                     : 'None of the currently held positions have simulation coverage'
                 }
               >
                 <span className={`n num${expectedReturn === null ? '' : expectedReturn >= 0 ? ' good' : ' bad'}`}>
                   {fmtPct(expectedReturn)}
-                  {rawGapReturn !== null && <span className="stat-subvalue">gap {fmtPct(rawGapReturn)}</span>}
                 </span>
                 <span className="l">Expected Return</span>
               </div>
@@ -1676,7 +1681,7 @@ export default function PositionsView() {
                         {r.blocked && (
                           <span
                             className="pos-blocked-mark"
-                            title="Blocked for a new entry right now (trend/earnings/low-vol/sim-return/short-growth gate) — still held, this is informational only."
+                            title={`Blocked for new entry: ${r.blockedReason}`}
                           >
                             !
                           </span>

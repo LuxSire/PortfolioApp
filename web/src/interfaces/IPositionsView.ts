@@ -142,10 +142,14 @@ export interface PositionRow extends Partial<TickerFactors> {
   upd: string | null
   rating: string | null
   savgpe: number | null
-  // true when rating is Strong Buy/Strong Sell and heldPositionBlocked
+  // true when rating is Strong Buy/Strong Sell and heldPositionBlockedReason
   // (PositionsView.tsx) says a NEW entry would fail a gate right now --
   // drives the red exclamation mark next to Rating.
   blocked: boolean
+  // The specific gate that tripped (trend/earnings/low-vol/sim-return/
+  // short-growth), human-readable -- shown in the "!" mark's tooltip. null
+  // whenever blocked is false.
+  blockedReason: string | null
 }
 
 // A symbol traded today (see TradesByTicker) that's now fully closed out

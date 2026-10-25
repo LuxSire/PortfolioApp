@@ -423,6 +423,7 @@ export default function SectorsView() {
       return av - bv
     }
     const posValSum = (groupRows: AssetRow[]) => groupRows.reduce((s, r) => s + (r.posval ?? 0), 0)
+    const grossValSum = (groupRows: AssetRow[]) => groupRows.reduce((s, r) => s + Math.abs(r.posval ?? 0), 0)
     const sectors: SectorGroup[] = [...bySector.entries()].map(([sectorGroup, byIndustry]) => {
       const sectorRows = [...byIndustry.values()].flat()
       const { factors, count } = computeFactorAverages(sectorRows, () => 1) as unknown as {
@@ -438,6 +439,7 @@ export default function SectorsView() {
           industry,
           count: industryCount,
           posValSum: posValSum(industryRows),
+          grossValSum: grossValSum(industryRows),
           factors: industryFactors,
           sectorDailyPct: meanOf(industryRows, 'dailyPct'),
           sectorWeeklyPct: meanOf(industryRows, 'weeklyPct'),
@@ -450,6 +452,7 @@ export default function SectorsView() {
         sectorGroup,
         count,
         posValSum: posValSum(sectorRows),
+        grossValSum: grossValSum(sectorRows),
         factors,
         sectorDailyPct: meanOf(sectorRows, 'dailyPct'),
         sectorWeeklyPct: meanOf(sectorRows, 'weeklyPct'),
@@ -525,6 +528,7 @@ export default function SectorsView() {
               <tr>
                 <th className="col-left col-name">Group</th>
                 <th># Assets</th>
+                <th title="Sum of |position value| across this group's held tickers -- long and short both add, unlike Pos Value below which nets them.">Gross Value</th>
                 <th>Pos Value</th>
                 <th title="Every ticker in this group, equal-weighted">Sector 1D</th>
                 <th title="Every ticker in this group, equal-weighted">Sector 1W</th>
@@ -552,6 +556,7 @@ export default function SectorsView() {
                         </span>
                       </td>
                       <td className="num">{sector.count}</td>
+                      <td className="num">{fmtMoney(sector.grossValSum || null)}</td>
                       <td className="num">{fmtMoney(sector.posValSum || null)}</td>
                       <td className={`num ${sector.sectorDailyPct === null ? '' : sector.sectorDailyPct >= 0 ? 'good' : 'bad'}`}>
                         {fmtRet(sector.sectorDailyPct)}
@@ -581,6 +586,7 @@ export default function SectorsView() {
                                 </span>
                               </td>
                               <td className="num">{industry.count}</td>
+                              <td className="num">{fmtMoney(industry.grossValSum || null)}</td>
                               <td className="num">{fmtMoney(industry.posValSum || null)}</td>
                               <td className={`num ${industry.sectorDailyPct === null ? '' : industry.sectorDailyPct >= 0 ? 'good' : 'bad'}`}>
                                 {fmtRet(industry.sectorDailyPct)}
@@ -623,6 +629,7 @@ export default function SectorsView() {
                                       </span>
                                     </td>
                                     <td className="num">—</td>
+                                    <td className="num">{fmtMoney(t.posval !== null && t.posval !== undefined ? Math.abs(t.posval) : null)}</td>
                                     <td className="num">{fmtMoney(t.posval)}</td>
                                     <td className={`num ${t.dailyPct === null || t.dailyPct === undefined ? '' : t.dailyPct >= 0 ? 'good' : 'bad'}`}>
                                       {fmtRet(t.dailyPct)}

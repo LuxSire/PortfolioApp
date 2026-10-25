@@ -6,6 +6,14 @@ function fmtPct(weight: number): string {
   return `${Math.round(weight * 1000) / 10}%`
 }
 
+// Spearman rank IC (GET /api/scoring-formula's ic, see
+// modules.backtest.factor_rank_ic) -- "--" when the backtest hasn't
+// accumulated enough observations for this factor yet, not a true 0.
+function fmtIc(ic: number | null): string {
+  if (ic === null) return '--'
+  return `${ic >= 0 ? '+' : ''}${ic.toFixed(3)}`
+}
+
 // The composite-score formulas sorted_screen.csv's `score` column is built
 // from (see scoring.py's score_rows/FACTOR_WEIGHTS) -- Standard for
 // everything outside the special columns below, Financials for a
@@ -111,6 +119,9 @@ export default function ScoringFormulaTable() {
                 <th>Utilities</th>
                 <th>Real Estate</th>
                 <th>Growth</th>
+                <th title="Spearman rank IC between this factor's rank and the ticker's actual forward return, pooled across every archived weekly backtest snapshot. Positive = ranked better actually did better.">
+                  Backtest IC
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -134,6 +145,9 @@ export default function ScoringFormulaTable() {
                     <td className={`num${utilitiesChanged ? ' scoring-weight-changed' : ''}`}>{fmtPct(f.utilitiesWeight)}</td>
                     <td className={`num${realEstateChanged ? ' scoring-weight-changed' : ''}`}>{fmtPct(f.realEstateWeight)}</td>
                     <td className={`num${growthChanged ? ' scoring-weight-changed' : ''}`}>{fmtPct(f.growthWeight)}</td>
+                    <td className={`num${f.ic !== null && f.ic < 0 ? ' bad' : f.ic !== null && f.ic > 0 ? ' good' : ''}`}>
+                      {fmtIc(f.ic)}
+                    </td>
                   </tr>
                 )
               })}
@@ -146,6 +160,7 @@ export default function ScoringFormulaTable() {
                 <td className="num">{fmtPct(utilitiesTotal)}</td>
                 <td className="num">{fmtPct(realEstateTotal)}</td>
                 <td className="num">{fmtPct(growthTotal)}</td>
+                <td className="num"></td>
               </tr>
             </tfoot>
           </table>

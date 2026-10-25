@@ -154,8 +154,8 @@ _HIST_YF_FILE = os.path.join("data", "yfinance", "price_history.json")
 # RecommendationsView.tsx and ib_server.py by hand.
 DAILY_MOVE_GATE_SD = 1.0
 SHORT_GROWTH_CEILING = 0.10
-TREND_NO_BUY = 25   # strict: no long at trend < 25
-TREND_NO_SELL = 75  # strict: no short at trend > 75
+TREND_NO_BUY = 20   # strict: no long at trend < 20
+TREND_NO_SELL = 80  # strict: no short at trend > 80
 MEAN_REVERSION_OVERBOUGHT = 80
 MEAN_REVERSION_OVERSOLD = 20
 
@@ -827,7 +827,9 @@ def build_target_portfolio(rec_file, sim_file, exclude_groups=None):
             # Daily-move gate -- same rule as RecommendationsView.tsx's
             # dailyMoveBlocks / ib_server.py's _rec_daily_move_blocks: no new
             # long above +1 sd, no new short below -1 sd (prior ~3 months'
-            # daily returns, derive.reconcile_daily_move).
+            # daily returns, derive.reconcile_daily_move). Live-only -- NOT
+            # applied in modules/backtest.py (removed there, user request
+            # 2026-10-21).
             mz = c.get("dailyMoveZ")
             if mz is not None and (mz > DAILY_MOVE_GATE_SD if side == "Long" else mz < -DAILY_MOVE_GATE_SD):
                 continue

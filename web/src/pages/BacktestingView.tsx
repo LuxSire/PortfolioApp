@@ -22,6 +22,26 @@ function signClass(v: number | null | undefined): string {
   if (v === null || v === undefined) return ''
   return v > 0 ? 'good' : v < 0 ? 'bad' : ''
 }
+// Three-tier color for a figure being judged against up to two baselines
+// at once (explicit instruction, Portfolio/Buy/Sell rows): dark green when
+// it beats BOTH baselines, light green when it beats only one, red when it
+// beats neither. Falls back to the plain sign-based good/bad (signClass)
+// when neither baseline has a value to compare against that week/overall.
+function tierClass(
+  value: number | null | undefined,
+  baselineA: number | null | undefined,
+  baselineB: number | null | undefined
+): string {
+  if (value === null || value === undefined) return ''
+  const comparisons: boolean[] = []
+  if (baselineA !== null && baselineA !== undefined) comparisons.push(value > baselineA)
+  if (baselineB !== null && baselineB !== undefined) comparisons.push(value > baselineB)
+  if (comparisons.length === 0) return signClass(value)
+  const beats = comparisons.filter(Boolean).length
+  if (beats === comparisons.length) return 'cell-beats-both'
+  if (beats === 0) return 'cell-worse-both'
+  return 'cell-beats-one'
+}
 // Small-font "n=<count>" next to a row's label (Group column) -- the
 // effective number of names behind that row, shown once per row rather
 // than repeated in every weekly cell (still available there via `title`
@@ -29,6 +49,14 @@ function signClass(v: number | null | undefined): string {
 function fmtN(n: number | null | undefined) {
   if (!n) return null
   return <span className="cell-n">n={n}</span>
+}
+// Per-week "(n)" shown right next to that week's own return, so the stock
+// count behind a side's weekly performance doesn't require a hover --
+// explicit instruction, 2026-10-21. Same count fmtN already averages across
+// weeks for the row label; this is just that same number, week by week.
+function fmtCellN(n: number | null | undefined) {
+  if (!n) return null
+  return <span className="cell-n"> ({n})</span>
 }
 // Average count across only the weeks compoundReturn would actually fold
 // in (return !== null/undefined) -- matches compoundReturn's own
@@ -272,6 +300,26 @@ export default function BacktestingView() {
     }
     return out
   }, [weeks])
+  // "All sell" -- the mirror-image benchmark of "All long" above: EVERY
+  // symbol in that week's whole rated universe, treated as a SHORT
+  // position instead. A long-rated ticker's position P&L gets un-flipped
+  // (negated) to recover the raw stock return and then re-flipped the
+  // other way (short convention); a short-rated ticker's P&L is already
+  // short-signed, so it's used as-is. Used as one of the two baselines the
+  // Sell portfolio/short_strong_sell rows are tiered against (explicit
+  // instruction) -- shown as its own row at the bottom of the table too.
+  const allSellByWeek = useMemo(() => {
+    const out: Record<string, { return: number; count: number }> = {}
+    for (const w of weeks) {
+      const returns = w.currentModel.tickers
+        .map((t) => (t.return === null || t.return === undefined ? null : t.group.startsWith('long') ? -t.return : t.return))
+        .filter((r): r is number => r !== null)
+      if (returns.length) {
+        out[w.week] = { return: returns.reduce((a, b) => a + b, 0) / returns.length, count: returns.length }
+      }
+    }
+    return out
+  }, [weeks])
   // Plain labeled divider row, spanning the full table width, to visually
   // separate the Long / Short / Portfolio (and Other/baseline) blocks.
   const sectionHeaderRow = (label: string) => (
@@ -280,35 +328,35 @@ export default function BacktestingView() {
     </tr>
   )
   // One row for a RestrictedGroupKey (5% or 2.5% subset of long_strong_buy/
-  // short_strong_sell), same beats-"All long" highlighting as those rows.
-  const renderRestrictedRow = (key: RestrictedGroupKey, negateBaseline: boolean) => {
+  // short_strong_sell), tiered against the same two baselines (explicit
+  // instruction) as its own parent group's row -- allLongByWeek/
+  // allSellByWeek plus allRatedLongShortByWeek, passed in by the caller.
+  const renderRestrictedRow = (
+    key: RestrictedGroupKey,
+    baselineAByWeek: Record<string, { return: number; count: number }>,
+    baselineBByWeek: Record<string, { return: number; count: number }>
+  ) => {
     const compounded = compoundReturn(weeks.map((w) => w.currentModel.groups[key]?.return))
-    const baselineRaw = compoundReturn(weeks.map((w) => allLongByWeek[w.week]?.return))
-    const baselineCompounded = baselineRaw !== null && negateBaseline ? -baselineRaw : baselineRaw
-    const beatsBaselineCompounded = baselineCompounded !== null && compounded !== null && compounded > baselineCompounded
+    const baselineACompounded = compoundReturn(weeks.map((w) => baselineAByWeek[w.week]?.return))
+    const baselineBCompounded = compoundReturn(weeks.map((w) => baselineBByWeek[w.week]?.return))
+    const compoundedClass = tierClass(compounded, baselineACompounded, baselineBCompounded)
     return (
       <tr key={key}>
         <td className={`col-left ${RESTRICTED_GROUP_CLASS[key]}`}>
           {RESTRICTED_GROUP_LABEL[key]}
           {fmtN(avgCount(weeks.map((w) => w.currentModel.groups[key])))}
         </td>
-        <td className={`num ${beatsBaselineCompounded ? 'cell-beats-baseline' : signClass(compounded)}`}>
+        <td className={`num ${compoundedClass}`}>
           {fmtPct(compounded)}
           {riskStats(weeks.map((w) => w.currentModel.groups[key]?.return))}
         </td>
         {pagedWeeks.map((w) => {
           const c = w.currentModel.groups[key]
-          const rawBaseline = allLongByWeek[w.week]?.return
-          const baseline = rawBaseline !== null && rawBaseline !== undefined && negateBaseline ? -rawBaseline : rawBaseline
-          const beatsBaseline =
-            baseline !== null && baseline !== undefined && c?.return !== null && c?.return !== undefined && c.return > baseline
+          const cellClass = tierClass(c?.return ?? null, baselineAByWeek[w.week]?.return ?? null, baselineBByWeek[w.week]?.return ?? null)
           return (
-            <td
-              key={w.week}
-              className={`num ${beatsBaseline ? 'cell-beats-baseline' : signClass(c?.return ?? null)}`}
-              title={c?.count ? `${c.count} names` : undefined}
-            >
+            <td key={w.week} className={`num ${cellClass}`} title={c?.count ? `${c.count} names` : undefined}>
               {fmtPct(c?.return ?? null)}
+              {fmtCellN(c?.count)}
             </td>
           )
         })}
@@ -526,16 +574,16 @@ export default function BacktestingView() {
                     <tr key={label}>
                       {(() => {
                         const compounded = compoundReturn(weeks.map((w) => accessor(w)?.return))
-                        const baselineCompounded = compoundReturn(weeks.map((w) => allRatedLongShortByWeek[w.week]?.return))
-                        const beatsBaselineCompounded =
-                          baselineCompounded !== null && compounded !== null && compounded > baselineCompounded
+                        const baselineACompounded = compoundReturn(weeks.map((w) => allLongByWeek[w.week]?.return))
+                        const baselineBCompounded = compoundReturn(weeks.map((w) => allRatedLongShortByWeek[w.week]?.return))
+                        const compoundedClass = tierClass(compounded, baselineACompounded, baselineBCompounded)
                         return (
                           <>
                             <td className="col-left">
                               {label}
                               {fmtN(avgCount(weeks.map((w) => accessor(w))))}
                             </td>
-                            <td className={`num ${beatsBaselineCompounded ? 'cell-beats-baseline' : signClass(compounded)}`}>
+                            <td className={`num ${compoundedClass}`}>
                               {fmtPct(compounded)}
                               {riskStats(weeks.map((w) => accessor(w)?.return))}
                             </td>
@@ -544,16 +592,11 @@ export default function BacktestingView() {
                       })()}
                       {pagedWeeks.map((w) => {
                         const c = accessor(w)
-                        const baseline = allRatedLongShortByWeek[w.week]?.return
-                        const beatsBaseline =
-                          baseline !== null && baseline !== undefined && c?.return !== null && c?.return !== undefined && c.return > baseline
+                        const cellClass = tierClass(c?.return ?? null, allLongByWeek[w.week]?.return ?? null, allRatedLongShortByWeek[w.week]?.return ?? null)
                         return (
-                          <td
-                            key={w.week}
-                            className={`num ${beatsBaseline ? 'cell-beats-baseline' : signClass(c?.return ?? null)}`}
-                            title={c?.count ? `${c.count} names` : undefined}
-                          >
+                          <td key={w.week} className={`num ${cellClass}`} title={c?.count ? `${c.count} names` : undefined}>
                             {fmtPct(c?.return ?? null)}
+                            {fmtCellN(c?.count)}
                           </td>
                         )
                       })}
@@ -574,6 +617,7 @@ export default function BacktestingView() {
                       return (
                         <td key={w.week} className={`num ${signClass(c?.return ?? null)}`} title={c?.count ? `${c.count} names` : undefined}>
                           {fmtPct(c?.return ?? null)}
+                          {fmtCellN(c?.count)}
                         </td>
                       )
                     })}
@@ -592,6 +636,7 @@ export default function BacktestingView() {
                       return (
                         <td key={w.week} className={`num ${signClass(c?.return ?? null)}`} title={c?.count ? `${c.count} names` : undefined}>
                           {fmtPct(c?.return ?? null)}
+                          {fmtCellN(c?.count)}
                         </td>
                       )
                     })}
@@ -599,35 +644,56 @@ export default function BacktestingView() {
                 </tbody>
                 <tbody>
                   {sectionHeaderRow('Long')}
-                  {renderRestrictedRow('long_strong_buy_restricted_2', false)}
-                  {renderRestrictedRow('long_strong_buy_restricted_4', false)}
+                  {renderRestrictedRow('long_strong_buy_restricted_2', allLongByWeek, allRatedLongShortByWeek)}
+                  {renderRestrictedRow('long_strong_buy_restricted_4', allLongByWeek, allRatedLongShortByWeek)}
                   {GROUPS.map((g) => {
                     const compounded = compoundReturn(weeks.map((w) => w.currentModel.groups[g]?.return))
-                    // long_strong_buy vs. its naive "All long" baseline,
-                    // short_strong_sell vs. the OPPOSITE of that same
-                    // baseline (-(All long) -- if you'd shorted every
-                    // symbol instead of buying it) -- explicit
-                    // instruction: dark-green the cell wherever the gated
-                    // top tier actually beat the naive buy/sell-everything
-                    // baseline for its own side.
-                    const baselineCompoundedRaw =
+                    // long_strong_buy vs. [All long, All rated long-short];
+                    // short_strong_sell vs. [All sell, All rated long-
+                    // short] -- same two-baseline tiering as the Portfolio
+                    // rows above (explicit instruction): dark green beats
+                    // both, light green beats one, red beats neither. Every
+                    // other group falls through to the plain sign color
+                    // (tierClass's own fallback when both baselines are null).
+                    const baselineAByWeek = g === 'long_strong_buy' ? allLongByWeek : g === 'short_strong_sell' ? allSellByWeek : null
+                    const baselineACompounded = baselineAByWeek ? compoundReturn(weeks.map((w) => baselineAByWeek[w.week]?.return)) : null
+                    const baselineBCompounded =
                       g === 'long_strong_buy' || g === 'short_strong_sell'
-                        ? compoundReturn(weeks.map((w) => allLongByWeek[w.week]?.return))
+                        ? compoundReturn(weeks.map((w) => allRatedLongShortByWeek[w.week]?.return))
                         : null
-                    const baselineCompounded =
-                      baselineCompoundedRaw !== null && g === 'short_strong_sell' ? -baselineCompoundedRaw : baselineCompoundedRaw
-                    const beatsBaselineCompounded = baselineCompounded !== null && compounded !== null && compounded > baselineCompounded
+                    const compoundedClass = tierClass(compounded, baselineACompounded, baselineBCompounded)
                     return [
                       g === 'short_strong_sell' ? sectionHeaderRow('Short') : null,
-                      g === 'short_strong_sell' ? renderRestrictedRow('short_strong_sell_restricted_2', true) : null,
-                      g === 'short_strong_sell' ? renderRestrictedRow('short_strong_sell_restricted_4', true) : null,
+                      g === 'short_strong_sell' ? renderRestrictedRow('short_strong_sell_restricted_2', allSellByWeek, allRatedLongShortByWeek) : null,
+                      g === 'short_strong_sell' ? renderRestrictedRow('short_strong_sell_restricted_4', allSellByWeek, allRatedLongShortByWeek) : null,
+                      g === 'hold' ? (
+                        <tr key="all-sell-baseline">
+                          <td className="col-left">
+                            All sell (every symbol, held short regardless of rating)
+                            {fmtN(avgCount(weeks.map((w) => allSellByWeek[w.week])))}
+                          </td>
+                          <td className={`num ${signClass(compoundReturn(weeks.map((w) => allSellByWeek[w.week]?.return)))}`}>
+                            {fmtPct(compoundReturn(weeks.map((w) => allSellByWeek[w.week]?.return)))}
+                            {riskStats(weeks.map((w) => allSellByWeek[w.week]?.return))}
+                          </td>
+                          {pagedWeeks.map((w) => {
+                            const c = allSellByWeek[w.week]
+                            return (
+                              <td key={w.week} className={`num ${signClass(c?.return ?? null)}`} title={c?.count ? `${c.count} names` : undefined}>
+                                {fmtPct(c?.return ?? null)}
+                                {fmtCellN(c?.count)}
+                              </td>
+                            )
+                          })}
+                        </tr>
+                      ) : null,
                       g === 'hold' ? sectionHeaderRow('Other') : null,
                       <tr key={g}>
                         <td className={`col-left ${GROUP_CLASS[g]}`}>
                           {GROUP_LABEL[g]}
                           {fmtN(avgCount(weeks.map((w) => w.currentModel.groups[g])))}
                         </td>
-                        <td className={`num ${beatsBaselineCompounded ? 'cell-beats-baseline' : signClass(compounded)}`}>
+                        <td className={`num ${compoundedClass}`}>
                           {fmtPct(compounded)}
                           {g !== 'long_blocked' && g !== 'short_blocked' && g !== 'hold'
                             ? riskStats(weeks.map((w) => w.currentModel.groups[g]?.return))
@@ -635,17 +701,13 @@ export default function BacktestingView() {
                         </td>
                         {pagedWeeks.map((w) => {
                           const c = w.currentModel.groups[g]
-                          const rawBaseline = g === 'long_strong_buy' || g === 'short_strong_sell' ? allLongByWeek[w.week]?.return : null
-                          const baseline = rawBaseline !== null && rawBaseline !== undefined && g === 'short_strong_sell' ? -rawBaseline : rawBaseline
-                          const beatsBaseline =
-                            baseline !== null && baseline !== undefined && c?.return !== null && c?.return !== undefined && c.return > baseline
+                          const baselineA = baselineAByWeek ? baselineAByWeek[w.week]?.return ?? null : null
+                          const baselineB = g === 'long_strong_buy' || g === 'short_strong_sell' ? allRatedLongShortByWeek[w.week]?.return ?? null : null
+                          const cellClass = tierClass(c?.return ?? null, baselineA, baselineB)
                           return (
-                            <td
-                              key={w.week}
-                              className={`num ${beatsBaseline ? 'cell-beats-baseline' : signClass(c?.return ?? null)}`}
-                              title={c?.count ? `${c.count} names` : undefined}
-                            >
+                            <td key={w.week} className={`num ${cellClass}`} title={c?.count ? `${c.count} names` : undefined}>
                               {fmtPct(c?.return ?? null)}
+                              {fmtCellN(c?.count)}
                             </td>
                           )
                         })}
@@ -659,13 +721,13 @@ export default function BacktestingView() {
               Equal-weight mean position P&amp;L: +stock return for Long groups, −stock return for Short groups, so
               positive always means the pick worked. Each position is held 5 trading days, or closed earlier at the
               close of the first day that moves ≥ 1.5σ in its favour (σ = its 3-month daily volatility at entry) —
-              take-profit. n (next to a row's label, or hover a weekly cell) = candidates
-              with IB daily bars in the window. The small line under each Compounded figure is that row's own weekly
+              take-profit. n (next to a row's label = that row's average across weeks; next to a weekly
+              cell, in parens = that week's own count) = candidates with IB daily bars in the window. The small line under each Compounded figure is that row's own weekly
               average weekly return (simple mean of its weeks), annualized return, weekly volatility (population stdev
               of its weekly returns) and a Sharpe built on the COMPOUNDED return over that volatility -- not the
               standard annualized Sharpe, and no risk-free rate subtracted. Needs at least 2 weeks with a return to compute;
               "—" otherwise.
-              "blocked" = failed a Recommendations entry gate (a daily move beyond ±1σ against the trade, the Trend filter (weak stocks not bought, strong ones not sold), a simulation pointing the wrong way, too-strong revenue growth to short, or earnings within the week) — a working
+              "blocked" = failed an entry gate (the Trend filter (weak stocks not bought, strong ones not sold), a simulation pointing the wrong way, too-strong revenue growth to short, or earnings within the week) — the daily-move gate is live-only (RecommendationsView.tsx), not applied here, so it's never a reason in this backtest. A working
               gate makes the blocked group worse than its un-blocked counterpart. Short interest is no longer one of
               these — it's a continuous scoring factor now (short_interest_rank), not a gate, after a working gate
               turned out to be excluding the best-performing shorts (see modules/scoring.py's own FACTOR_WEIGHTS
@@ -721,6 +783,7 @@ export default function BacktestingView() {
                           return (
                             <td key={w.week} className={`num ${signClass(c?.return ?? null)}`} title={c?.count ? `${c.count} names` : undefined}>
                               {fmtPct(c?.return ?? null)}
+                              {fmtCellN(c?.count)}
                             </td>
                           )
                         })}
@@ -781,6 +844,7 @@ export default function BacktestingView() {
                                 return (
                                   <td key={w.week} className={`num ${signClass(c?.return ?? null)}`} title={c?.count ? `${c.count} names` : undefined}>
                                     {fmtPct(c?.return ?? null)}
+                                    {fmtCellN(c?.count)}
                                   </td>
                                 )
                               })}

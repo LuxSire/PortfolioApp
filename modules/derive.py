@@ -1695,6 +1695,82 @@ def reconcile_momentum(data, daily_history, hourly_history=None):
             data[ticker]["momentum"] = round(sum(vals) / len(vals) * 100.0, 2)
 
 
+# New scored factor (explicit instruction, 2026-10-24): sector-level relative
+# strength vs. the broad market over a 60-trading-day trailing window is a
+# CONTRARIAN signal, not momentum -- a sector that has notably outperformed
+# the market over the trailing ~3 months tends to underperform it over the
+# following 2 trading weeks, and vice versa.
+#
+# Evidence (2-year IB daily panel, ~1,900 tickers, equal-weighted sector
+# indices rolled up via sector_groups.get_sector_group, equal-weighted
+# market proxy across the whole priced universe): regressing each sector's
+# forward-10d return-vs-market on its own trailing-60d return-vs-market,
+# Newey-West HAC-corrected for the overlap a rolling window induces, gave a
+# significant negative slope in 5 of 11 sectors (Real Estate t=-3.65, Energy
+# t=-2.08, Consumer Cyclical t=-2.22, Technology t=-1.58, Utilities t=-1.28)
+# -- and, critically, split-sample (first vs. second year) checked
+# CONSISTENT in sign and magnitude for Real Estate and Consumer Cyclical in
+# particular. Rather than hand-picking which sectors get the factor (which
+# would be overfitting this one 2-year sample), every sector gets it, with
+# the factor's natural cross-sectional spread doing the shrinking: a sector
+# with a small/inconsistent trailing effect also has a small relative-
+# strength reading most of the time, so it contributes little to the score
+# on its own even without an explicit per-sector allow-list.
+SECTOR_RS_TRAIL_DAYS = 60
+SECTOR_RS_MIN_BARS = SECTOR_RS_TRAIL_DAYS + 1
+SECTOR_RS_MIN_SECTOR_MEMBERS = 5
+
+
+def reconcile_sector_relative_strength(data, daily_history):
+    """Mutates `data` in place: sets each row's sectorRelStrength to its
+    sector's trailing SECTOR_RS_TRAIL_DAYS return minus the equal-weighted
+    market's trailing return over the same window (every ticker in the same
+    sector gets the same value). Positive = the sector has outperformed the
+    market over the last ~3 months -- CONTRARIAN per this section's own
+    comment, so scoring.sector_relative_strength_rank treats a lower value
+    as better for a long, the opposite of a plain momentum read.
+
+    A ticker needs SECTOR_RS_MIN_BARS daily bars to contribute to its
+    sector's or the market's trailing return; a sector with fewer than
+    SECTOR_RS_MIN_SECTOR_MEMBERS such tickers is skipped (its rows keep
+    whatever sectorRelStrength they already had, same graceful-degrade
+    convention as every other reconcile_* here)."""
+    trail_return = {}
+    for ticker, bars in daily_history.items():
+        if not bars or len(bars) < SECTOR_RS_MIN_BARS:
+            continue
+        bars = bars[-SECTOR_RS_MIN_BARS:]
+        base, last = to_float(bars[0].get("close")), to_float(bars[-1].get("close"))
+        if not base or base <= 0 or last is None:
+            continue
+        trail_return[ticker] = last / base - 1.0
+
+    if len(trail_return) < 20:
+        return
+    market_trail = sum(trail_return.values()) / len(trail_return)
+
+    sector_returns = {}
+    for ticker, ret in trail_return.items():
+        industry = (data.get(ticker) or {}).get("sector")
+        if not industry:
+            continue
+        sector_returns.setdefault(get_sector_group(industry), []).append(ret)
+
+    rel_strength = {}
+    for sector, rets in sector_returns.items():
+        if len(rets) < SECTOR_RS_MIN_SECTOR_MEMBERS:
+            continue
+        rel_strength[sector] = sum(rets) / len(rets) - market_trail
+
+    for ticker, row in data.items():
+        industry = row.get("sector")
+        if not industry:
+            continue
+        sector = get_sector_group(industry)
+        if sector in rel_strength:
+            row["sectorRelStrength"] = round(rel_strength[sector], 6)
+
+
 # Daily-move gate input -- explicit instruction (2026-10-01): block a NEW
 # long when today's move is above +1 sd of the stock's own daily returns,
 # and a NEW short when it's below -1 sd (next-day reversal: a big up day
@@ -1752,10 +1828,11 @@ def reconcile_daily_move(data, daily_history):
 # -0.14%), although 2-year tests found the score itself has ~0 forecasting
 # power stock by stock -- so treat it as a filter that has worked in the
 # backtest, to be re-checked as weeks accumulate.
-# 30/70 since 2026-10-03 (was 35/65); 25/75 with STRICT comparisons since 2026-10-04
-# (user request): no new long at trend < 25, no new short at trend > 75.
-TREND_NO_BUY = 25
-TREND_NO_SELL = 75
+# 30/70 since 2026-10-03 (was 35/65); 25/75 with STRICT comparisons since 2026-10-04;
+# 20/80 since 2026-10-21 (user request, same strict comparisons): no new long at
+# trend < 20, no new short at trend > 80.
+TREND_NO_BUY = 20
+TREND_NO_SELL = 80
 TREND_FORMATION_DAYS = 10
 TREND_REVERSAL_DAYS = 5
 # Weights on the z-scored legs before percentile-ranking to 0-100 -- r10

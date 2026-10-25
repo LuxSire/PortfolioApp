@@ -18,6 +18,13 @@ export interface ScoringFactor {
   utilitiesWeight: number
   realEstateWeight: number
   growthWeight: number
+  // Spearman rank IC between this factor's rank and the ticker's ACTUAL
+  // forward return, pooled across every archived weekly backtest snapshot
+  // (modules.backtest.factor_rank_ic) -- positive means "ranked better ->
+  // actually did better." null when the backtest hasn't accumulated
+  // enough observations yet (e.g. right after a new factor is added).
+  ic: number | null
+  icObservations: number | null
 }
 
 // One row of the Rating Breakdown table -- sorted_screen.csv's `rating`

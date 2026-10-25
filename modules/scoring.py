@@ -47,6 +47,35 @@ def most_recent_completed_trading_day():
     return d.isoformat()
 
 
+def most_recent_expected_ib_bar_date():
+    """Today, rolled back over the weekend -- the IB-daily/hourly-history
+    staleness gate's own cutoff (main.py's download_ib_daily_history/
+    download_ib_hourly_history, ib_server.py's refresh_daily_history_on_demand/
+    refresh_hourly_history_on_demand), kept distinct from
+    most_recent_completed_trading_day() above. That function's "yesterday"
+    answer is right for _price_history_staleness's yfinance check, which
+    deliberately excludes a ticker's own same-day bar (yfinance's same-day
+    "close" is often just the latest trade price, not a settled one -- see
+    that function's docstring). IB's daily/hourly bars are different: IB
+    only returns a day's bar once it's actually settled, so a bar dated
+    today IS a real close, not an estimate, and treating "yesterday" as the
+    expected cutoff left every IB staleness check a day behind all day --
+    confirmed live (2026-10-20): with today's close already in from IB for
+    many tickers, 1,113/1,943 tickers were still sitting on Monday's bar
+    and silently skipped as "fresh enough" since most_recent_completed_
+    trading_day() still returned Monday on a Tuesday run, so Tuesday's own
+    bar was simply never fetched until the following day aged "yesterday"
+    into Tuesday. Comparing against today's date instead fetches a
+    ticker's current-day bar as soon as it's actually available, with the
+    existing paced/rate-limited request loop and per-ticker merge already
+    handling an IB Gateway that hasn't published today's bar yet (that
+    ticker just stays correctly "stale" and gets retried next run)."""
+    d = date.today()
+    while d.weekday() >= 5:  # Saturday=5, Sunday=6
+        d -= timedelta(days=1)
+    return d.isoformat()
+
+
 # ---------------------------------------------------------------------- #
 #  Shared ranking primitives                                              #
 # ---------------------------------------------------------------------- #
@@ -1095,6 +1124,19 @@ def momentum_rank(rows):
     return result
 
 
+# Sector relative strength vs. market, 60 trading days trailing (see
+# modules.derive.reconcile_sector_relative_strength for the evidence and the
+# field's own sign convention). CONTRARIAN: a sector that has outperformed
+# the market over the trailing window tends to underperform it afterward, so
+# a LOWER sectorRelStrength (the sector lagged the market) ranks BETTER for
+# a long -- rank_ascending's default direction, no sign flip needed. Missing
+# ranked worst (1.0), same default as most factors here -- a ticker whose
+# sector couldn't be computed (too few priced members) is the exception
+# case, not the common one.
+def sector_relative_strength_rank(rows):
+    return rank_ascending(rows, lambda d: to_float(d.get("sectorRelStrength")))
+
+
 def eps_trend_rank(rows):
     """Average of high epsRevision0y and high epsRevision1y ranks;
     missing ranked NEUTRAL (0.5), not worst. Each is the consensus EPS
@@ -1918,7 +1960,10 @@ FACTOR_WEIGHTS = {
     "eps_volatility": ("Yearly EPS volatility", 0.05, 0.05, 0.05, 0.05, 0.0),
     "fcf": ("Price/FCF", 0.05, 0.0, 0.0, 0.05, 0.05),
     "ev_ebitda": ("EV/EBITDA", 0.04, 0.0, 0.05, 0.0, 0.0),
-    "momentum": ("Reversal (next-day: close location, RSI(2), 3-day return)", 0.03, 0.03, 0.03, 0.03, 0.03),
+    # 3%->2% everywhere (explicit instruction, 2026-10-24), funding half of
+    # sector_rel_strength's new 2% weight below -- see that factor's own
+    # comment for the other half (earnings_growth 6%->5%).
+    "momentum": ("Reversal (next-day: close location, RSI(2), 3-day return)", 0.02, 0.02, 0.02, 0.02, 0.02),
     "eps_trend": ("EPS-estimate revision trend", 0.08, 0.16, 0.08, 0.11, 0.11),
     "analyst": ("Analyst conviction", 0.01, 0.01, 0.01, 0.01, 0.01),
     "forecast_return": ("Simulations (sim return)", 0.16, 0.16, 0.16, 0.16, 0.19),
@@ -1934,10 +1979,20 @@ FACTOR_WEIGHTS = {
     "peg": ("PEG ratio", 0.0, 0.05, 0.02, 0.02, 0.01),
     "trailing_ps": ("Trailing P/S", 0.01, 0.01, 0.01, 0.01, 0.01),
     "growth": ("Revenue growth", 0.04, 0.06, 0.02, 0.06, 0.07),
-    "earnings_growth": ("Earnings growth", 0.06, 0.06, 0.06, 0.06, 0.06),
+    # 6%->5% everywhere (explicit instruction, 2026-10-24) -- the other half
+    # of sector_rel_strength's funding, see momentum's own comment above.
+    "earnings_growth": ("Earnings growth", 0.05, 0.05, 0.05, 0.05, 0.05),
+    # New factor (explicit instruction, 2026-10-24): sector relative
+    # strength vs. market, 60bd trailing, contrarian (see
+    # modules.derive.reconcile_sector_relative_strength for the evidence).
+    # 2% in every column, funded by trimming momentum 3%->2% and
+    # earnings_growth 6%->5% everywhere (1pp each).
+    "sector_rel_strength": ("Sector relative strength vs. market (60bd, contrarian)", 0.02, 0.02, 0.02, 0.02, 0.02),
     "earnings_surprise": ("Earnings surprise track record (beat/miss history)", 0.02, 0.02, 0.02, 0.02, 0.02),
     "earnings_pead": ("Post-earnings-announcement drift (most recent surprise)", 0.02, 0.02, 0.02, 0.02, 0.02),
-    "exp_revenue_growth": ("Eulerpool expected revenue growth (forward consensus)", 0.04, 0.04, 0.04, 0.04, 0.04),
+    # 4%->3% everywhere (explicit instruction, 2026-10-24) -- funds
+    # short_interest's +1pp below.
+    "exp_revenue_growth": ("Eulerpool expected revenue growth (forward consensus)", 0.03, 0.03, 0.03, 0.03, 0.03),
     "debt": ("Debt/equity vs. sector average", 0.07, 0.02, 0.07, 0.02, 0.07),
     # Growth only, trimmed 2%->1% -- covers the last 1pp of insiders' cut
     # below that its own weight couldn't absorb (Growth's insiders was
@@ -1971,7 +2026,9 @@ FACTOR_WEIGHTS = {
     # short thesis as crowding rises (this factor's whole "high short
     # interest = bullish squeeze setup" direction), rather than an
     # all-or-nothing cliff at one threshold.
-    "short_interest": ("Short interest (contrarian)", 0.04, 0.04, 0.04, 0.04, 0.06),
+    # +1pp everywhere (explicit instruction, 2026-10-24), funded by
+    # trimming exp_revenue_growth 4%->3% above.
+    "short_interest": ("Short interest (contrarian)", 0.05, 0.05, 0.05, 0.05, 0.07),
     "sentiment": ("News/social sentiment", 0.01, 0.01, 0.01, 0.01, 0.01),
     "institutional": ("Institutional 13F ownership change (QoQ)", 0.02, 0.02, 0.02, 0.02, 0.05),
     # Cut 2pp everywhere (1pp in Growth, which only had 1% to begin with --
@@ -1992,6 +2049,62 @@ FINANCIALS_WEIGHTS = {factor: v[2] for factor, v in FACTOR_WEIGHTS.items()}
 UTILITIES_WEIGHTS = {factor: v[3] for factor, v in FACTOR_WEIGHTS.items()}
 REAL_ESTATE_WEIGHTS = {factor: v[4] for factor, v in FACTOR_WEIGHTS.items()}
 GROWTH_WEIGHTS = {factor: v[5] for factor, v in FACTOR_WEIGHTS.items()}
+
+
+def compute_factor_ranks(
+    rows,
+    sentiment_scores=None,
+    insider_scores=None,
+    short_interest_scores=None,
+    fair_value_scores=None,
+    consensus_scores=None,
+    guidance_scores=None,
+    institutional_scores=None,
+):
+    """{factor_key: {symbol: rank}} for every FACTOR_WEIGHTS entry -- the
+    exact per-factor ranks score_rows sums into its composite score,
+    extracted into its own function so something other than score_rows
+    (modules.backtest's rank-IC check, in particular) can read a single
+    factor's ranks without recomputing/duplicating this list."""
+    sentiment_scores = sentiment_scores or {}
+    insider_scores = insider_scores or {}
+    short_interest_scores = short_interest_scores or {}
+    fair_value_scores = fair_value_scores or {}
+    consensus_scores = consensus_scores or {}
+    guidance_scores = guidance_scores or {}
+    institutional_scores = institutional_scores or {}
+
+    return {
+        "pe": pe_rank(rows),
+        "sector_pe": sector_relative_pe_rank(rows),
+        "eps_volatility": eps_volatility_rank(rows),
+        "fcf": fcf_rank(rows),
+        "ev_ebitda": ev_ebitda_rank(rows),
+        "momentum": momentum_rank(rows),
+        "sector_rel_strength": sector_relative_strength_rank(rows),
+        "eps_trend": eps_trend_rank(rows),
+        "analyst": analyst_conviction_rank(rows, consensus_scores),
+        "forecast_return": forecast_return_rank(rows),
+        "sim_prob_above": sim_prob_above_rank(rows),
+        "pe_vs_trailing": pe_vs_trailing_rank(rows),
+        "peg": peg_rank(rows),
+        "trailing_ps": trailing_ps_rank(rows),
+        "growth": growth_rank(rows),
+        "earnings_growth": earnings_growth_rank(rows),
+        "earnings_surprise": earnings_surprise_rank(rows),
+        "earnings_pead": earnings_pead_rank(rows),
+        "exp_revenue_growth": exp_revenue_growth_rank(rows),
+        "debt": debt_rank(rows),
+        "liquidity": liquidity_rank(rows),
+        "roe": roe_rank(rows),
+        "short_interest": short_interest_rank(rows, short_interest_scores),
+        "sentiment": sentiment_rank(rows, sentiment_scores),
+        "institutional": institutional_rank(rows, institutional_scores),
+        "insiders": insiders_rank(rows, insider_scores),
+        "margin": margin_rank(rows),
+        "fair_value": fair_value_rank(rows, fair_value_scores),
+        "guidance": guidance_rank(rows, guidance_scores),
+    }
 
 
 def score_rows(
@@ -2047,44 +2160,16 @@ def score_rows(
     applied to which ticker differs, so e.g. a Real-Estate ticker's
     sector_pe percentile still reflects the whole market, not just
     other Real Estate names."""
-    sentiment_scores = sentiment_scores or {}
-    insider_scores = insider_scores or {}
-    short_interest_scores = short_interest_scores or {}
-    fair_value_scores = fair_value_scores or {}
-    consensus_scores = consensus_scores or {}
-    guidance_scores = guidance_scores or {}
-    institutional_scores = institutional_scores or {}
-
-    ranks_by_factor = {
-        "pe": pe_rank(rows),
-        "sector_pe": sector_relative_pe_rank(rows),
-        "eps_volatility": eps_volatility_rank(rows),
-        "fcf": fcf_rank(rows),
-        "ev_ebitda": ev_ebitda_rank(rows),
-        "momentum": momentum_rank(rows),
-        "eps_trend": eps_trend_rank(rows),
-        "analyst": analyst_conviction_rank(rows, consensus_scores),
-        "forecast_return": forecast_return_rank(rows),
-        "sim_prob_above": sim_prob_above_rank(rows),
-        "pe_vs_trailing": pe_vs_trailing_rank(rows),
-        "peg": peg_rank(rows),
-        "trailing_ps": trailing_ps_rank(rows),
-        "growth": growth_rank(rows),
-        "earnings_growth": earnings_growth_rank(rows),
-        "earnings_surprise": earnings_surprise_rank(rows),
-        "earnings_pead": earnings_pead_rank(rows),
-        "exp_revenue_growth": exp_revenue_growth_rank(rows),
-        "debt": debt_rank(rows),
-        "liquidity": liquidity_rank(rows),
-        "roe": roe_rank(rows),
-        "short_interest": short_interest_rank(rows, short_interest_scores),
-        "sentiment": sentiment_rank(rows, sentiment_scores),
-        "institutional": institutional_rank(rows, institutional_scores),
-        "insiders": insiders_rank(rows, insider_scores),
-        "margin": margin_rank(rows),
-        "fair_value": fair_value_rank(rows, fair_value_scores),
-        "guidance": guidance_rank(rows, guidance_scores),
-    }
+    ranks_by_factor = compute_factor_ranks(
+        rows,
+        sentiment_scores=sentiment_scores,
+        insider_scores=insider_scores,
+        short_interest_scores=short_interest_scores,
+        fair_value_scores=fair_value_scores,
+        consensus_scores=consensus_scores,
+        guidance_scores=guidance_scores,
+        institutional_scores=institutional_scores,
+    )
     scored = []
     for symbol, d in rows:
         sector = d.get("sector")

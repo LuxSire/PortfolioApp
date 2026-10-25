@@ -157,7 +157,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -435,7 +435,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "Auto & Truck Dealerships"
   },
   {
@@ -775,7 +775,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -1959,7 +1959,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -2049,7 +2049,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -2193,7 +2193,7 @@
     "market": "SMART",
     "country": "US",
     "active": 1,
-    "sector": "Chemicals"
+    "sector": "Specialty Chemicals"
   },
   {
     "symbol": "ASPN",
@@ -2299,7 +2299,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "Electrical Equipment & Parts"
   },
   {
@@ -2569,7 +2569,7 @@
     "market": "SMART",
     "country": "US",
     "active": 1,
-    "sector": "Medical Instruments & Supplies"
+    "sector": "Medical Devices"
   },
   {
     "symbol": "AVT",
@@ -3535,7 +3535,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "Medical Instruments & Supplies"
   },
   {
@@ -3581,7 +3581,7 @@
     "market": "SMART",
     "country": "US",
     "active": 1,
-    "sector": "Financial Data & Stock Exchanges"
+    "sector": "Software - Infrastructure"
   },
   {
     "symbol": "BLX",
@@ -3626,7 +3626,7 @@
     "market": "SMART",
     "country": "US",
     "active": 1,
-    "sector": "Software - Application"
+    "sector": "Capital Markets"
   },
   {
     "symbol": "BMO",
@@ -3919,8 +3919,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Software - Application"
+    "active": 0,
+    "sector": "Software - Application",
+    "inactiveReason": "acquisition 2026-10-20: Salesforce To Buy Braze In $5.7 Billion, All-Cash Deal As Acquisitions Continue -- IBD"
   },
   {
     "symbol": "BSET",
@@ -4117,8 +4118,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Insurance Brokers"
+    "active": 0,
+    "sector": "Insurance Brokers",
+    "inactiveReason": "acquisition 2026-09-14: Press Release: The Baldwin Group to Go Private -2-"
   },
   {
     "symbol": "BWMN",
@@ -4162,7 +4164,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -4225,8 +4227,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Residential Construction"
+    "active": 0,
+    "sector": "Residential Construction",
+    "inactiveReason": "acquisition 2026-10-15: Press Release: Beazer Homes Stockholders Overwhelmingly Vote to Approve Dream Finders' Acquisition of Beazer Homes"
   },
   {
     "symbol": "C",
@@ -4379,7 +4382,7 @@
     "market": "SMART",
     "country": "US",
     "active": 1,
-    "sector": "Auto & Truck Dealerships"
+    "sector": "Internet Content & Information"
   },
   {
     "symbol": "CARL",
@@ -4693,7 +4696,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "Advertising Agencies"
   },
   {
@@ -5221,7 +5224,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "Banks - Regional"
   },
   {
@@ -7601,7 +7604,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -7819,7 +7822,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -8898,7 +8901,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -12679,8 +12682,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Medical Devices"
+    "active": 0,
+    "sector": "Medical Devices",
+    "inactiveReason": "acquisition 2026-10-21: Press Release: Integer Holdings Corporation Stockholders Approve Proposals in Connection with KKR's Proposed Acquisition of Integer"
   },
   {
     "symbol": "ITIC",
@@ -12733,7 +12737,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -13586,8 +13590,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Household & Personal Products"
+    "active": 0,
+    "sector": "Household & Personal Products",
+    "inactiveReason": "acquisition 2026-10-01: * Kimberly-Clark: Acquisition of Kenvue Remains on Track to Close in 4Q >KMB"
   },
   {
     "symbol": "KW",
@@ -13649,7 +13654,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -15112,7 +15117,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -15247,7 +15252,7 @@
     "market": "SMART",
     "country": "US",
     "active": 1,
-    "sector": "Telecom Services"
+    "sector": "Packaged Foods"
   },
   {
     "symbol": "MIDD",
@@ -16133,8 +16138,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Software - Application"
+    "active": 0,
+    "sector": "Software - Application",
+    "inactiveReason": "acquisition 2026-10-08: Press Release: Brink's Receives CMA Acceptance in Principle of Proposed Remedy Relating to Pending Acquisition of NCR Atleos"
   },
   {
     "symbol": "NATR",
@@ -16592,7 +16598,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -17671,8 +17677,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Medical Care Facilities"
+    "active": 0,
+    "sector": "Medical Care Facilities",
+    "inactiveReason": "acquisition 2026-10-06: * CD&R and McKesson Will Acquire Option Care Health for $32.05/Shr, Reflecting Enterprise Value of About $5.8 B >MCK OPCH"
   },
   {
     "symbol": "OPEN",
@@ -17761,7 +17768,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -18039,8 +18046,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Auto & Truck Dealerships"
+    "active": 0,
+    "sector": "Auto & Truck Dealerships",
+    "inactiveReason": "acquisition 2026-10-15: Penske Automotive to Be Taken Private by Penske, Mitsui -- Update"
   },
   {
     "symbol": "PAGS",
@@ -18282,8 +18290,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Drug Manufacturers - Specialty & Generic"
+    "active": 0,
+    "sector": "Drug Manufacturers - Specialty & Generic",
+    "inactiveReason": "acquisition 2026-10-08: Viatris to Buy Pacira BioSciences for $1.65 Billion -- Update"
   },
   {
     "symbol": "PCT",
@@ -18559,7 +18568,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "Mortgage Finance"
   },
   {
@@ -18927,7 +18936,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -19358,7 +19367,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "Entertainment"
   },
   {
@@ -19419,8 +19428,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Software - Application"
+    "active": 0,
+    "sector": "Software - Application",
+    "inactiveReason": "acquisition 2026-10-05: * Schneider Electric to Buy PTC in All-Cash Deal"
   },
   {
     "symbol": "PTCT",
@@ -19599,8 +19609,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Diagnostics & Research"
+    "active": 0,
+    "sector": "Diagnostics & Research",
+    "inactiveReason": "acquisition 2026-10-21: * EQT Agrees to Buy Qiagen for EUR46.50/Shr"
   },
   {
     "symbol": "QLYS",
@@ -19634,7 +19645,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "Semiconductors"
   },
   {
@@ -20262,7 +20273,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "Mortgage Finance"
   },
   {
@@ -20703,7 +20714,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -20712,8 +20723,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Trucking"
+    "active": 0,
+    "sector": "Trucking",
+    "inactiveReason": "acquisition 2026-10-05: C.H. Robinson to Buy RXO for About $5.8 Billion -- 3rd Update"
   },
   {
     "symbol": "RXRX",
@@ -21229,7 +21241,7 @@
     "market": "SMART",
     "country": "US",
     "active": 1,
-    "sector": "Specialty Industrial Machinery"
+    "sector": "Integrated Freight & Logistics"
   },
   {
     "symbol": "SEVN",
@@ -22641,7 +22653,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "REIT - Mortgage"
   },
   {
@@ -22857,8 +22869,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Semiconductors"
+    "active": 0,
+    "sector": "Semiconductors",
+    "inactiveReason": "acquisition 2026-10-05: ON Semi Tweaks Plan To Acquire Synaptics -- WSJ"
   },
   {
     "symbol": "SYRE",
@@ -23710,7 +23723,7 @@
     "market": "SMART",
     "country": "US",
     "active": 1,
-    "sector": "Financial Conglomerates"
+    "sector": "Insurance Brokers"
   },
   {
     "symbol": "TREX",
@@ -24015,7 +24028,7 @@
     "market": "SMART",
     "country": "US",
     "active": 1,
-    "sector": "Conglomerates"
+    "sector": "Oil & Gas Equipment & Services"
   },
   {
     "symbol": "TTMI",
@@ -24114,7 +24127,7 @@
     "market": "SMART",
     "country": "US",
     "active": 1,
-    "sector": "Diagnostics & Research"
+    "sector": "Biotechnology"
   },
   {
     "symbol": "TXG",
@@ -24123,7 +24136,7 @@
     "market": "SMART",
     "country": "US",
     "active": 1,
-    "sector": "Health Information Services"
+    "sector": "Medical Devices"
   },
   {
     "symbol": "TXN",
@@ -25221,8 +25234,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Software - Infrastructure"
+    "active": 0,
+    "sector": "Software - Infrastructure",
+    "inactiveReason": "acquisition 2026-10-15: Proofpoint to Acquire Varonis in $6.3 Billion Cybersecurity Deal -- WSJ"
   },
   {
     "symbol": "VRNT",
@@ -25568,8 +25582,9 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
-    "sector": "Entertainment"
+    "active": 0,
+    "sector": "Entertainment",
+    "inactiveReason": "acquisition 2026-10-06: Paramount Completes $81B Acquisition of Warner Bros."
   },
   {
     "symbol": "WBS",
@@ -25604,7 +25619,7 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sector": "Mortgage Finance"
   },
   {

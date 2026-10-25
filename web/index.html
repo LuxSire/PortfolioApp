@@ -8,6 +8,44 @@
   </head>
   <body>
     <div id="root"></div>
+    <!-- React 19.2's dev-only "Components" Performance track feature
+         feature-detects itself ONCE, at react-dom's own module top level, as
+         `typeof performance.measure === 'function' && typeof
+         console.timeStamp === 'function' && ...`. When that's true it both
+         (a) recursively diffs every mounted/updated component's old vs new
+         props and (b) calls performance.measure() to log the result -- with
+         no way to opt out otherwise. On pages with many components mounting
+         repeatedly (Recommendations: 100+ cards, each with several nested
+         sub-components, remounted on every tab switch), the buffered User
+         Timing entries this creates are never cleared and eventually exhaust
+         the browser's performance-entry buffer -- confirmed live:
+         "Performance.measure: Data cannot be cloned, out of memory" followed
+         by React's own "Should not already be working" invariant crash,
+         hanging/crashing the page. A NO-OP override wouldn't be enough: a
+         no-op is still `typeof ... === 'function'`, so the feature-detect
+         would still pass and the expensive diffing would still run on every
+         commit even with the crash itself silenced -- deleting the property
+         instead makes the detection itself fail, skipping the diffing AND
+         the measuring entirely. No app code here uses performance.measure
+         (grepped, none does), so removing it is safe -- this only disables
+         React's optional dev profiling hook into the Chrome Performance
+         panel's User Timing track, not any app behavior. Must run as a
+         plain, non-module script BEFORE the type="module" bundle below:
+         module scripts are deferred and execute after this one, but the
+         feature-detection above happens the first time react-dom's own
+         module is evaluated, so this has to land before that. Assigns
+         `undefined` rather than `delete`-ing: `measure` lives on
+         Performance.prototype, not as the instance's own property, so
+         `delete window.performance.measure` would silently no-op (delete
+         only removes OWN properties) and leave the inherited method
+         reachable; assigning shadows it with an own `undefined` property
+         instead, which is what actually makes `typeof
+         performance.measure === 'function'` fail. Harmless in production
+         too (production React doesn't reference performance.measure at all
+         -- grepped the built bundle), so this isn't gated to dev. -->
+    <script>
+      if (window.performance) window.performance.measure = undefined
+    </script>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

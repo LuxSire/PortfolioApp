@@ -68,6 +68,7 @@ export interface IndustryGroup {
   industry: string
   count: number
   posValSum: number
+  grossValSum: number
   factors: Record<string, number | null>
   sectorDailyPct: number | null
   sectorWeeklyPct: number | null
@@ -81,6 +82,7 @@ export interface SectorGroup {
   sectorGroup: string | null
   count: number
   posValSum: number
+  grossValSum: number
   factors: Record<string, number | null>
   sectorDailyPct: number | null
   sectorWeeklyPct: number | null

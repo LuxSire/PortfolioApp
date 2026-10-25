@@ -122,9 +122,20 @@ body {
   margin-left: 4px;
 }
 
-.cell-beats-baseline {
+/* BacktestingView.tsx's tierClass() -- Portfolio/Buy/Sell rows judged
+   against up to two baselines at once: dark green beats both, light green
+   beats only one, red beats neither. */
+.cell-beats-both {
   background: #0f3d24;
   color: #e3f3e8;
+}
+.cell-beats-one {
+  background: #1f5c35;
+  color: #e3f3e8;
+}
+.cell-worse-both {
+  background: #4a1f1c;
+  color: #f5dfdc;
 }
 
 /* BacktestingView.tsx's riskStats() -- "vol · Sharpe · Sortino" line
@@ -301,7 +312,7 @@ body {
 }
 
 .positions-perf-row > .take-profit-log {
-  flex: 0 1 520px; /* 400px + 30% */
+  flex: 0 1 760px; /* widened from 520px (400px + 30%), explicit instruction -- more room for Details text */
   min-width: 0;
   margin: 0 0 0 auto; /* pushed to the right edge of the row */
 }
@@ -2212,6 +2223,11 @@ td.col-blocked {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  // Explicit instruction, 2026-10-20: the whole card opens the position-
+  // sizer modal (PositionSizerModal) on click -- cursor + a slightly
+  // stronger hover lift signal that, same affordance language as a button,
+  // without needing to look like one.
+  cursor: pointer;
   /* Explicit instruction: these cards should read as floating above the
      page, not flat against it -- a visibly deeper/softer shadow than
      .asset-card's own base --shadow (0 1px 2px / 0 8px 24px, both at 6%
@@ -2221,6 +2237,14 @@ td.col-blocked {
      -- comes after .asset-card in this file and shares its specificity,
      so the later declaration wins normally, without needing !important. */
   box-shadow: 0 2px 6px rgba(20, 23, 28, 0.1), 0 14px 32px rgba(20, 23, 28, 0.14);
+  transition: box-shadow 0.12s ease, transform 0.12s ease;
+}
+
+.recommendation-card:hover,
+.recommendation-card:focus-visible {
+  box-shadow: 0 4px 10px rgba(20, 23, 28, 0.14), 0 18px 40px rgba(20, 23, 28, 0.18);
+  transform: translateY(-1px);
+  outline: none;
 }
 
 /* A ticker already held (long or short — see RecommendationsView.jsx's
@@ -2257,7 +2281,7 @@ td.col-blocked {
 }
 
 /* RecommendationCard's own held treatment (Long/Short idea-list cards
-   specifically) — explicit instruction: light blue, not the dark brown
+   specifically) — explicit instruction: light grey, not the dark brown
    recommendation-card-held above uses for CloseCard/RejectedCard. Kept as
    its own class rather than recoloring recommendation-card-held itself,
    since this app's held-in-portfolio brown is a deliberate, previously-
@@ -2268,18 +2292,18 @@ td.col-blocked {
    --good/--bad/--warn are darker shades tuned for contrast against a pale
    background rather than this app's dark-mode-calibrated (light-on-dark)
    values the brown/navy variants reuse. When a card is BOTH held and the
-   optimizer's current pick, this light blue wins over the green
+   optimizer's current pick, this light grey wins over the green
    .recommendation-card.recommendation-card-target-portfolio would
    otherwise apply -- explicit instruction, "already in portfolio" is the
    stronger read and target-portfolio is just a fallback for a pick you
    don't already hold -- see the dedicated compound override just below
    that green rule further down this file. */
 .recommendation-card-held-portfolio {
-  --surface: #b8d4ec;
-  --surface-2: #a5c6e3;
-  --line: #85aed3;
-  --ink: #102338;
-  --muted: #3d566d;
+  --surface: #dcdee2;
+  --surface-2: #cdd0d5;
+  --line: #aeb2b9;
+  --ink: #1f2227;
+  --muted: #565c64;
   --good: #1f7a4c;
   --bad: #b3392e;
   --warn: #8a6a12;
@@ -2447,14 +2471,14 @@ tr.row-target {
    (0,2,0) specificity as .recommendation-card.recommendation-card-
    target-portfolio above; placed AFTER it in source order so this wins
    the tie whenever a card carries both classes (RecommendationCard's own
-   held-portfolio light blue, not the green). Re-pins every token exactly
+   held-portfolio light grey, not the green). Re-pins every token exactly
    like -held-portfolio itself, not a partial override. */
 .recommendation-card-held-portfolio.recommendation-card-target-portfolio {
-  --surface: #b8d4ec;
-  --surface-2: #a5c6e3;
-  --line: #85aed3;
-  --ink: #102338;
-  --muted: #3d566d;
+  --surface: #dcdee2;
+  --surface-2: #cdd0d5;
+  --line: #aeb2b9;
+  --ink: #1f2227;
+  --muted: #565c64;
   --good: #1f7a4c;
   --bad: #b3392e;
   --warn: #8a6a12;
@@ -2489,7 +2513,7 @@ tr.row-target {
 
 /* Small corner flag for a HELD position that's also blocked for a new
    entry (explicit instruction, 2026-10-17) -- the card itself stays the
-   normal recommendation-card-held-portfolio light blue (you already own
+   normal recommendation-card-held-portfolio light grey (you already own
    it, so it shouldn't read as greyed-out/inactive like
    recommendation-card-blocked-top5 above), this is the only blocked
    signal. Pinned top-right regardless of the card's own color tokens
@@ -3411,6 +3435,77 @@ tr.has-notes {
   font-weight: 400;
   color: var(--muted);
   margin-left: 6px;
+}
+
+/* RecommendationsView.tsx's PositionSizerModal -- current-portfolio vs.
+   with-this-position Expected Return/Volatility/Sharpe, same modal-backdrop/
+   modal-panel shell as NoteModal/HolderModal above. */
+.sizer-stats-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0 20px;
+}
+
+.sizer-stats-table th,
+.sizer-stats-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.sizer-stats-table th.num,
+.sizer-stats-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.sizer-stats-table thead th {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.sizer-input-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.sizer-input-row label {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.sizer-price {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.sizer-input-row input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sizer-added-value {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.sizer-note {
+  margin: 0 0 16px;
+  font-size: 13px;
+  color: var(--warn);
 }
 
 .sim-note-text {

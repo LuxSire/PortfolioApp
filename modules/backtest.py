@@ -23,8 +23,10 @@ RecommendationsView.tsx applies:
 
 Each candidate's forward return is taken from IB's daily bars
 (``data/IB/price_history_daily_3mo.json``), held exactly HOLDING_TRADING_DAYS
-(5) TRADING days -- not a flat 7 CALENDAR days, which used to drift between
-3 and 5 actual trading days depending on where a weekend or holiday fell:
+(5) TRADING days -- Monday (the first trading day after the Friday screen)
+through Friday of that same calendar week, not a flat 7 CALENDAR days
+(which used to drift between 3 and 5 actual trading days depending on
+where a weekend or holiday fell):
 
   entry = _session_avg_price (first ~2h average) on the FIRST trading day
           AFTER the screen date -- not that day's own close (explicit
@@ -32,14 +34,14 @@ Each candidate's forward return is taken from IB's daily bars
           until that bar closes, so the earliest realistic fill is the
           next session, not a look-ahead fill on the triggering bar
           itself)
-  exit  = same _session_avg_price, on the first trading day after the
-          5th trading-day close following entry -- i.e. the first session
-          after the NEXT screen date, for the same look-ahead reason (see
-          _window_series/_build_week). This also means a ticker that
-          stays in the same group week over week chains seamlessly --
-          week N's exit date/price is identically week N+1's own entry
-          date/price, so there's no separate "already held, skip
-          re-entry" case to model.
+  exit  = that same week's Friday close (explicit instruction, 2026-10-21:
+          the week's own performance must be Monday through Friday, all 5
+          weekdays -- not Tuesday through the FOLLOWING Monday, which an
+          earlier version of this shifted to by repricing the exit bar to
+          the next session's own avg price). A continuously-held ticker's
+          legs are no longer literally chained price-for-price week to
+          week (there's a real, if small, Friday-close-to-Monday-avg gap
+          at the seam) -- see _window_series/_build_week.
 
 then per group, equal-weight:
 
@@ -94,7 +96,7 @@ import statistics
 from datetime import date, datetime, timedelta, timezone
 
 from modules import derive
-from modules.scoring import rating_for_percentile, score_rows
+from modules.scoring import FACTOR_WEIGHTS, compute_factor_ranks, rating_for_percentile, score_rows
 
 GROUPS = [
     "long_strong_buy",
@@ -209,12 +211,12 @@ def _low_vol_blocks(row):
     return vol is not None and vol < _VOL_GATE_MIN_ANNUALIZED
 
 
-# Daily-move gate -- mirrors RecommendationsView.tsx's dailyMoveBlocks: no
-# new long when the entry day's move is above +DAILY_MOVE_GATE_SD sd of the
-# stock's prior ~3 months of daily returns, no new short below -that.
-# dailyMoveZ is recomputed as of each week's own date in
-# _recompute_momentum_asof (derive.reconcile_daily_move), so it applies to
-# every archived week, not only ones written after the column existed.
+# Daily-move gate -- REMOVED (user request, 2026-10-21; mirrors the same
+# removal in RecommendationsView.tsx/PositionsView.tsx/ib_server.py/
+# portfolio_optimizer.py). dailyMoveZ is still computed (derive.
+# reconcile_daily_move, recomputed as of each week's own date in
+# _recompute_momentum_asof) for display/the entry-rule overlay's own live
+# move test, it just no longer blocks a long/short gate here.
 # Trend entry filter -- mirrors RecommendationsView.tsx's trendBlocks: no new
 # long at trend < derive.TREND_NO_BUY ("don't buy weak stocks"), no new
 # short at trend > derive.TREND_NO_SELL ("don't sell strong stocks"). Not a
@@ -226,12 +228,6 @@ def _trend_blocks(row, side):
         return False
     return t < derive.TREND_NO_BUY if side == "long" else t > derive.TREND_NO_SELL
 
-
-def _daily_move_blocks(row, side):
-    z = _f(row.get("dailyMoveZ"))
-    if z is None:
-        return False
-    return z > derive.DAILY_MOVE_GATE_SD if side == "long" else z < -derive.DAILY_MOVE_GATE_SD
 
 _HISTORY_RE = re.compile(r"sorted_screen[ _](\d{4})(\d{2})(\d{2})\.csv$")
 
@@ -293,8 +289,6 @@ def _long_gate_reasons(row, entry_cutoff, exit_cutoff):
     sim_return = _f(row.get("simReturn"))
     if sim_return is not None and sim_return < 0:
         reasons.append("sim_return")
-    if _daily_move_blocks(row, "long"):
-        reasons.append("daily_move")
     if _trend_blocks(row, "long"):
         reasons.append("trend")
     if _earnings_blocks(row, entry_cutoff, exit_cutoff):
@@ -326,8 +320,6 @@ def _short_gate_reasons(row, entry_cutoff, exit_cutoff):
     sim_return = _f(row.get("simReturn"))
     if sim_return is not None and sim_return > 0:
         reasons.append("sim_return")
-    if _daily_move_blocks(row, "short"):
-        reasons.append("daily_move")
     if _trend_blocks(row, "short"):
         reasons.append("trend")
     if _growth_blocks_short(row):
@@ -398,32 +390,32 @@ def _closes_from_raw(raw):
     return closes
 
 
-def _load_daily_closes(daily_file):
-    """{ticker: [(date_iso, close), ...]} sorted by date."""
-    try:
-        with open(daily_file) as f:
-            raw = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-    closes = {}
-    for ticker, bars in raw.items():
-        series = sorted(
-            ((b["date"][:10], float(b["close"])) for b in bars or [] if b.get("date") and b.get("close") is not None)
-        )
-        if series:
-            closes[ticker] = series
-    return closes
-
-
-def _window_series(series, entry_cutoff, exit_cutoff, hourly_by_day=None):
+def _window_series(series, entry_cutoff, exit_cutoff, hourly_by_day=None, continuation=None):
     """Close path for one ticker's weekly return: the FIRST TRADING DAY
     AFTER entry_cutoff (not entry_cutoff's own close -- explicit
     instruction, 2026-10-16: entry_cutoff is the Friday screen date, and
     its rating isn't known until that bar closes, so the earliest a
     position can actually be opened is the next session -- priced via
     _session_avg_price rather than that day's own close, which would be
-    look-ahead bias), then every bar after it up to exit_cutoff. None when
-    there's no such entry bar or nothing after it in the window."""
+    look-ahead bias), THEN THAT SAME DAY'S OWN CLOSE (explicit instruction,
+    2026-10-21: the week's performance must cover Monday through Friday,
+    all 5 weekdays, not Tuesday through the following Monday -- a new
+    position is ADDED Monday morning at the session-average price, but
+    still owes the rest of Monday's own move, so Monday's close is the
+    first real return in the path, not skipped), then every later bar up
+    to exit_cutoff. None when there's no such entry bar or nothing after
+    it in the window.
+
+    continuation (date, close), when given, REPLACES the fresh Monday-
+    morning-average entry bar with that -- explicit instruction, 2026-10-21:
+    a position that was ALREADY held going into this week (same gated side
+    last week too, see _build_week's prev_holdings) was never actually
+    closed and re-opened at Monday's session average; it was sitting at
+    last week's own Friday close the whole weekend, so that's the real
+    baseline this week's return should be measured from, not a fresh
+    Monday-morning fill. Monday's own close is still the first bar AFTER
+    the baseline either way (see above) -- continuation only changes what
+    the baseline price/date IS, not which bars follow it."""
     if not series:
         return None
     entry_idx = None
@@ -435,8 +427,8 @@ def _window_series(series, entry_cutoff, exit_cutoff, hourly_by_day=None):
     if entry_idx is None or entry_idx + 1 >= len(series):
         return None
     entry_day, entry_close = series[entry_idx + 1]
-    path = [(entry_day, _session_avg_price(hourly_by_day, entry_day, entry_close))]
-    for d, c in series[entry_idx + 2:]:
+    path = [continuation] if continuation is not None else [(entry_day, _session_avg_price(hourly_by_day, entry_day, entry_close))]
+    for d, c in series[entry_idx + 1:]:
         if d <= exit_cutoff:
             path.append((d, c))
         else:
@@ -455,7 +447,7 @@ def _group_stats(members):
     }
 
 
-_GATE_REASONS = ("sim_return", "daily_move", "trend", "growth", "earnings", "low_vol", "sector_limit", "theme_limit", "style_limit")
+_GATE_REASONS = ("sim_return", "trend", "growth", "earnings", "low_vol", "sector_limit", "theme_limit", "style_limit")
 
 # Two stricter, nested cuts of Strong Buy/Strong Sell (2.5% ⊂ 5% ⊂ the
 # rating's own 10% -- scoring.RATING_THRESHOLDS) -- reported as extra
@@ -839,6 +831,12 @@ def _recompute_momentum_asof(rows, week_iso, daily_history, hourly_history):
     derive.reconcile_trend(data, daily_trunc, hourly_trunc)
     derive.reconcile_daily_move(data, daily_trunc)
     derive.reconcile_entry_timing(data, hourly_trunc)
+    # sectorRelStrength (explicit instruction, 2026-10-24): a BRAND NEW field,
+    # never archived at all before this factor existed -- every week older
+    # than today needs it computed here, the same no-lookahead way momentum
+    # above does, or factor_rank_ic below would see nothing but "missing"
+    # for every week except the very latest.
+    derive.reconcile_sector_relative_strength(data, daily_trunc)
 
 
 HOLDING_TRADING_DAYS = 5
@@ -1224,7 +1222,24 @@ def _apply_reit_ffo_asof(rows, as_of):
     derive.reconcile_reit_ffo({r["ticker"]: r for r in rows if r.get("ticker")}, hist, only_existing=True)
 
 
-def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=None):
+def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=None, prev_holdings=None):
+    """prev_holdings (explicit instruction, 2026-10-21): {ticker: ('long' |
+    'short', date, close)} -- the ACTUAL model's gated long_strong_buy/
+    short_strong_sell members as of the END of the PREVIOUS week (that
+    week's own last priced bar, normally its Friday close) -- see
+    build_backtest's loop, which threads this week to week. A ticker
+    that's STILL on the same gated side this week (checked below, before
+    its price path is built) was never really closed out and re-opened at
+    Monday's session average -- it continues from last week's own Friday
+    close instead, see _window_series' own continuation param. A side
+    FLIP (long last week, short this week, or vice versa) or dropping out
+    of the gated book entirely still gets a fresh Monday-morning entry,
+    same as a brand new name -- that's a real close-and-reopen, not a
+    continuation. This is intentionally based on the ACTUAL (archived)
+    model only, not each of actual/currentModel independently -- the two
+    models share one price path per ticker (see the comment below), and
+    "was this really held going into the weekend" is a fact about the
+    real portfolio, not the rescored counterfactual."""
     screen_date = date.fromisoformat(week_iso)
     entry_cutoff = week_iso
     # Generous calendar buffer (holidays + weekends can eat up to ~4 extra
@@ -1269,34 +1284,51 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
                 (b.get("date") or "")[:10]: (_f(b.get("open")), _f(b.get("high")), _f(b.get("low")))
                 for b in bars or []
             }
+    # Pre-pass: this week's ACTUAL-rating group, decided from `row` alone
+    # (the same gate functions _records_for calls later, just run early --
+    # cheap, and none of them need a price path) -- purely so the
+    # continuation check below can tell "still gated the same side" BEFORE
+    # the price path (whose own baseline that answer decides) gets built.
+    actual_group_now = {}
+    for row in rows:
+        ticker = row.get("ticker")
+        if ticker:
+            actual_group_now[ticker], _ = _group_for(row.get("rating"), row, entry_cutoff, exit_cutoff)
+
     for row in rows:
         ticker = row.get("ticker")
         if not ticker:
             continue
-        path = _window_series(closes.get(ticker), entry_cutoff, exit_cutoff, intra(ticker))
+        continuation = None
+        prev = (prev_holdings or {}).get(ticker)
+        if prev:
+            prev_side, prev_date, prev_close = prev
+            now_group = actual_group_now.get(ticker)
+            if (prev_side == "long" and now_group == "long_strong_buy") or (
+                prev_side == "short" and now_group == "short_strong_sell"
+            ):
+                continuation = (prev_date, prev_close)
+        path = _window_series(closes.get(ticker), entry_cutoff, exit_cutoff, intra(ticker), continuation=continuation)
         if path:
-            # Entry bar + up to HOLDING_TRADING_DAYS bars after it -- if
-            # fewer are actually available (short data at the edge of the
-            # cache), use what's there rather than dropping the ticker.
+            # Entry bar (Monday morning, session-avg price) + up to
+            # HOLDING_TRADING_DAYS (5) bars after it -- Monday's own close,
+            # then Tue/Wed/Thu/Fri's -- i.e. Monday through Friday's closing
+            # prices, the calendar week the screen's own Friday leads into.
+            # If fewer are actually available (short data at the edge of
+            # the cache), use what's there rather than dropping the ticker.
+            # No exit repricing (explicit instruction, 2026-10-21: reverses
+            # the 2026-10-16 change that repriced the exit bar to the
+            # FOLLOWING Monday's own session-avg, which shifted the whole
+            # week's measured performance a day late -- Tuesday through the
+            # next Monday instead of Monday through Friday -- and only
+            # looked right because an unbroken hold's legs still chained
+            # seamlessly week to week. The week's performance is just
+            # Friday's own closing price now, same look-ahead risk the
+            # entry fix still avoids on the OPEN side (a position is never
+            # assumed fillable at its own trigger bar's close), but on the
+            # exit side the position is already open and already rated, so
+            # there's no rating-not-known-yet to protect against.
             trimmed = path[: HOLDING_TRADING_DAYS + 1]
-            # Exit repricing (explicit instruction, 2026-10-16): when the
-            # full HOLDING_TRADING_DAYS are actually available, the last
-            # bar lands on the next model run's own Friday -- but by the
-            # same look-ahead argument as the entry fix above, that
-            # Friday's close isn't a realistic fill either (whether this
-            # ticker is still in the portfolio isn't known until that bar
-            # closes). Reprice it to the FOLLOWING session's own
-            # _session_avg_price -- which, chained week to week, is the
-            # SAME date/price the next week's own entry would compute for
-            # this ticker if it's still in the portfolio then, so a
-            # continuously-held position's weekly legs already chain
-            # seamlessly without needing to track "already held, skip
-            # re-entry" as a separate case. Left alone (still that day's
-            # plain close) when the week is still in progress -- there is
-            # no real exit yet to reprice.
-            if len(trimmed) == HOLDING_TRADING_DAYS + 1:
-                exit_day, exit_close = trimmed[-1]
-                trimmed[-1] = (exit_day, _session_avg_price(intra(ticker), exit_day, exit_close))
             paths[ticker] = trimmed
             sigmas[ticker] = _entry_sigma(closes.get(ticker), path[0][0])
 
@@ -1320,6 +1352,14 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
                 "blockedBy": reasons,
                 "sector": row.get("sector") or None,
                 "pnl": cum[-1],
+                # cumByDate is keyed off path[1:] only (not path[0], the
+                # baseline bar) -- for a fresh entry, path[1] is Monday's own
+                # close (same calendar date as path[0]'s Monday-morning
+                # average), so Monday still gets a real row here, just via
+                # path[1] rather than an explicit path[0] placeholder (that
+                # placeholder was removed, 2026-10-21: for a CONTINUATION
+                # entry path[0] is last week's own Friday, a date that must
+                # NOT leak into this week's own date axis).
                 "cumByDate": {d: v for (d, _), v in zip(path[1:], cum)},
                 "pct": pct_of(row),
             })
@@ -1339,7 +1379,11 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
 
     result = {
         "week": week_iso,
-        "entryDate": min((p[0][0] for p in paths.values()), default=None),
+        # p[1] (not p[0]) -- p[0] is the path's BASELINE bar, which for a
+        # continuation entry is last week's own Friday, not this week's
+        # Monday (see _window_series' continuation param). p[1] is always
+        # this week's Monday close regardless, continuation or not.
+        "entryDate": min((p[1][0] for p in paths.values() if len(p) > 1), default=None),
         "exitDate": max((p[-1][0] for p in paths.values()), default=None),
     }
     result.update(_summarize(actual_records))
@@ -1362,7 +1406,19 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
                     total *= 1.0 + x
                 result["currentModel"][key]["returnWithoutEntries"] = result["currentModel"][key]["return"]
                 result["currentModel"][key]["return"] = round(total - 1.0, 6)
-    return result
+    # Carry-forward state for NEXT week's own continuation check (see this
+    # function's own prev_holdings docstring) -- the ACTUAL model's gated
+    # members only, keyed by ticker, each with the side and that ticker's
+    # own last priced bar (normally this week's Friday close, but whatever
+    # `paths` actually ended on if data ran short).
+    next_holdings = {}
+    for r in actual_records:
+        if r["group"] in ("long_strong_buy", "short_strong_sell"):
+            p = paths.get(r["ticker"])
+            if p:
+                side = "long" if r["group"] == "long_strong_buy" else "short"
+                next_holdings[r["ticker"]] = (side, p[-1][0], p[-1][1])
+    return result, next_holdings
 
 
 def _load_json_or_empty(path):
@@ -1371,6 +1427,147 @@ def _load_json_or_empty(path):
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
+
+
+def _week_factor_observations(week_iso, csv_path, closes, daily_history):
+    """[(factor_rank_0_to_1, forward_return), ...] for every (scored ticker,
+    factor) pair in this one week's archived snapshot, reusing the same
+    price path (_window_series, 5-trading-day hold starting the first
+    session after the screen date) the rest of the backtest prices every
+    position with -- so "forward return" here means exactly what it means
+    everywhere else in this file, not a separate close-to-close shortcut.
+    factor_rank is modules.scoring.compute_factor_ranks' own 0 (best)..1
+    (worst) scale. Most factors read straight off the archived columns (no
+    re-derivation, same caveats _rescore_current_model's own docstring
+    already documents: simReturn/forecastReturn/sentiment/insiders/short-
+    interest aren't archived per-week and come back as a constant
+    "missing" rank for every ticker that week, which can only wash a real
+    factor's IC toward zero, never manufacture one) -- EXCEPT
+    sectorRelStrength, which never existed in any archived snapshot before
+    this factor was added, so it's recomputed here from daily_history
+    truncated to <= week_iso (same no-lookahead technique
+    _recompute_momentum_asof uses), the only way its IC can be checked
+    against weeks that predate it at all."""
+    screen_date = date.fromisoformat(week_iso)
+    entry_cutoff = week_iso
+    exit_cutoff = (screen_date + timedelta(days=12)).isoformat()
+    with open(csv_path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    _apply_reit_ffo_asof(rows, screen_date)
+    daily_trunc = {t: [b for b in bars if (b.get("date") or "")[:10] <= week_iso] for t, bars in daily_history.items()}
+    derive.reconcile_sector_relative_strength({r["ticker"]: r for r in rows if r.get("ticker")}, daily_trunc)
+
+    def scored(r):
+        if _f(r.get("score")) is not None:
+            return True
+        return r.get("earningsBasis") == "FFO" and (_f(r.get("forwardPE")) or 0) > 0 and (_f(r.get("price")) or 0) >= _MIN_PRICE
+
+    scorable = [(r["ticker"], r) for r in rows if r.get("ticker") and scored(r)]
+    if not scorable:
+        return []
+    # analystConsensus/sentimentScore/institutionalScore/fairValueUpside/
+    # guidanceDirection are all archived now (main.py's _with_short_interest
+    # writes each straight from the same score dict score_rows was handed,
+    # see that function's own comment) -- reconstructed here the same way,
+    # so a week archived AFTER each column was added gets a real factor_rank
+    # instead of "missing" for every ticker. A week archived BEFORE still
+    # comes back empty for whichever of these it predates -- nothing to
+    # reconstruct from a column that didn't exist yet.
+    def _scores(field, cast=_f):
+        return {t: cast(r.get(field)) for t, r in scorable if r.get(field) not in (None, "")}
+
+    ranks_by_factor = compute_factor_ranks(
+        scorable,
+        consensus_scores=_scores("analystConsensus"),
+        sentiment_scores=_scores("sentimentScore"),
+        institutional_scores=_scores("institutionalScore"),
+        fair_value_scores=_scores("fairValueUpside"),
+        guidance_scores=_scores("guidanceDirection", cast=lambda v: v),
+    )
+    out = []
+    for ticker, _row in scorable:
+        path = _window_series(closes.get(ticker), entry_cutoff, exit_cutoff)
+        if not path:
+            continue
+        trimmed = path[: HOLDING_TRADING_DAYS + 1]
+        if len(trimmed) < 2 or not trimmed[0][1]:
+            continue
+        forward_return = trimmed[-1][1] / trimmed[0][1] - 1.0
+        for factor, ranks in ranks_by_factor.items():
+            rank = ranks.get(ticker)
+            if rank is not None:
+                out.append((factor, rank, forward_return))
+    return out
+
+
+def _spearman(xs, ys):
+    """Spearman rank correlation (Pearson on each side's own ranks, ties
+    averaged) between two equal-length lists, or None if either side has
+    no variance to correlate."""
+    def pct_ranks(values):
+        order = sorted(range(len(values)), key=lambda i: values[i])
+        ranks = [0.0] * len(values)
+        i = 0
+        while i < len(order):
+            j = i
+            while j + 1 < len(order) and values[order[j + 1]] == values[order[i]]:
+                j += 1
+            avg_rank = (i + j) / 2.0
+            for k in range(i, j + 1):
+                ranks[order[k]] = avg_rank
+            i = j + 1
+        return ranks
+
+    rx, ry = pct_ranks(xs), pct_ranks(ys)
+    n = len(rx)
+    mx, my = sum(rx) / n, sum(ry) / n
+    sxy = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    sxx = sum((a - mx) ** 2 for a in rx)
+    syy = sum((b - my) ** 2 for b in ry)
+    if sxx == 0 or syy == 0:
+        return None
+    return sxy / (sxx * syy) ** 0.5
+
+
+FACTOR_IC_MIN_OBS = 50  # below this, one factor's IC is too noisy on this sample to show
+
+
+def factor_rank_ic(history_dir, closes, daily_history):
+    """{factor_key: {"label", "ic", "n"}} -- per-factor Spearman rank IC
+    (see _spearman), pooled across EVERY archived weekly snapshot and
+    every scored ticker that week: correlation between a ticker's rank on
+    that factor (0 = best) and its ACTUAL forward return over the
+    backtest's own 5-trading-day hold (see _week_factor_observations).
+    Sign is flipped so POSITIVE means "ranked better -> actually did
+    better" (rank 0 = best but low rank should pair with a HIGH forward
+    return, i.e. a good factor's raw Spearman(rank, forward_return) is
+    NEGATIVE; this returns -that, so the number reads the same direction
+    as every other "IC" figure this project's comments already cite).
+    A factor with fewer than FACTOR_IC_MIN_OBS pooled observations (e.g.
+    insiders/guidance, which are nearly always a flat "missing" rank in
+    the archived snapshots) comes back with ic=None rather than a number
+    built on too little real variance to mean anything.
+
+    `closes`/`daily_history` are build_backtest's own already-loaded (and
+    inactive-ticker-merged) dicts, passed in rather than reloaded here --
+    same "load each raw file exactly once" reasoning build_backtest's own
+    docstring gives for threading them through _build_week."""
+    obs_by_factor = {}
+    for week_iso, path in _history_files(history_dir):
+        for factor, rank, forward_return in _week_factor_observations(week_iso, path, closes, daily_history):
+            obs_by_factor.setdefault(factor, []).append((rank, forward_return))
+    result = {}
+    for factor, (label, *_weights) in FACTOR_WEIGHTS.items():
+        obs = obs_by_factor.get(factor, [])
+        n = len(obs)
+        if n < FACTOR_IC_MIN_OBS:
+            result[factor] = {"label": label, "ic": None, "n": n}
+            continue
+        ranks = [o[0] for o in obs]
+        fwds = [o[1] for o in obs]
+        rho = _spearman(ranks, fwds)
+        result[factor] = {"label": label, "ic": None if rho is None else round(-rho, 4), "n": n}
+    return result
 
 
 def build_backtest(history_dir, daily_file, hourly_file=None):
@@ -1397,12 +1594,23 @@ def build_backtest(history_dir, daily_file, hourly_file=None):
     hourly_history = (
         _with_inactive(_load_json_or_empty(hourly_file), hourly_file) if hourly_file is not None else None
     )
-    weeks = [
-        w
-        for week_iso, path in _history_files(history_dir)
-        if (w := _build_week(week_iso, path, closes, daily_history, hourly_history))["tickers"]
-    ]
+    # Explicit loop (not a list comprehension) -- each week's own
+    # next_holdings return value (see _build_week) has to feed into the
+    # NEXT iteration's prev_holdings argument, so a continuously-held
+    # position's weekly legs chain price-for-price (last week's Friday
+    # close -> this week's Monday close) instead of each week re-entering
+    # fresh at Monday's session average (2026-10-21).
+    weeks = []
+    prev_holdings = None
+    for week_iso, path in _history_files(history_dir):
+        w, prev_holdings = _build_week(week_iso, path, closes, daily_history, hourly_history, prev_holdings)
+        if w["tickers"]:
+            weeks.append(w)
     return {
         "generatedAt": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "weeks": weeks,
+        # Per-factor Spearman rank IC vs. actual forward return, pooled
+        # across every archived week (see factor_rank_ic's own docstring)
+        # -- surfaced on the Scoring tab next to each factor's weight.
+        "factorIC": factor_rank_ic(history_dir, closes, daily_history),
     }

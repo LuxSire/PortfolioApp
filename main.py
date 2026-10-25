@@ -28,42 +28,46 @@ download_all():    download() then, concurrently, an IB Gateway daily+hourly
                     social-sentiment fetch for the RATED_FOR_EXTRAS tickers,
                     then recalc(fresh_momentum=True) and a history snapshot.
                     `python main.py all` also calls download_eulerpool()
-                    right after (see that function's own docstring) --
-                    its own blanket 1-day cooldown means it actually
-                    refetches on the first `all` run of each day (and
-                    no-ops on any later same-day run). `python main.py
-                    all` (`all overwrite`
-                    bypasses the IB bar-refresh 3h cooldown AND
-                    download_eulerpool's own cooldown).
+                    and download_form4()/download_xbrl()/download_13f()/
+                    download_short_interest() right after (see each
+                    function's own docstring) -- each self-gated on its
+                    own output file's age (EULERPOOL_ALL_MAX_AGE_DAYS /
+                    SEC_FINRA_MAX_AGE_BUSINESS_DAYS), so they actually
+                    refetch only when stale and no-op otherwise. `python
+                    main.py all overwrite` bypasses the IB bar-refresh 3h
+                    cooldown AND every one of those age gates.
 download_prices():  recalc(fresh_momentum=True) -- rebuild from the raw dumps
                     with a fresh momentum-history pull, no `.info`/statement
                     refetch. `python main.py prices`.
 download_form4():   fetch SEC EDGAR Form 4 insider-transaction filings (see
-                    sec_edgar.py) for every RATED_FOR_EXTRAS ticker, same
-                    scoping as the social-sentiment fetch above -- a
-                    separate, independently-rate-limited data source, run
-                    on its own via `python main.py form4` rather than
-                    folded into download_all.
+                    sec_edgar.py) for the entire scored universe. Self-gated
+                    on FORM4_FILE's own age -- SEC_FINRA_MAX_AGE_BUSINESS_
+                    DAYS (5 business days) -- so safe to call from every
+                    `all` run now, or on its own via `python main.py form4`
+                    (`form4 overwrite` to force).
 download_xbrl():    fetch SEC EDGAR XBRL company facts (see sec_edgar.py) --
                     multi-year revenue/income/assets/equity/EPS history --
-                    for every RATED_FOR_EXTRAS ticker, same scoping/
-                    standalone-download reasoning as download_form4. Run via
-                    `python main.py xbrl`.
+                    for the entire scored universe. Same age gate as
+                    download_form4, keyed off XBRL_FACTS_FILE. Run via
+                    `python main.py xbrl` (`xbrl overwrite` to force).
 download_13f():     fetch SEC's latest quarterly bulk 13F institutional-
-                    holdings dataset (see sec_edgar.py) for every
-                    RATED_FOR_EXTRAS ticker, matched by company name (13F
-                    is filed BY managers ABOUT what they hold, not by the
-                    issuer, so there's no per-ticker CIK the way Form 4/
-                    XBRL have) -- a single bulk download, not one request
-                    per ticker. Run via `python main.py 13f`.
+                    holdings dataset (see sec_edgar.py) for the entire
+                    scored universe, matched by company name (13F is filed
+                    BY managers ABOUT what they hold, not by the issuer, so
+                    there's no per-ticker CIK the way Form 4/XBRL have) --
+                    a single bulk download, not one request per ticker.
+                    Same age gate as download_form4, keyed off
+                    THIRTEENF_FILE, even though 13F itself only changes
+                    quarterly. Run via `python main.py 13f` (`13f
+                    overwrite` to force).
 download_short_interest(): fetch FINRA's latest biweekly equity short
-                    interest settlement file (see finra.py) for every
-                    RATED_FOR_EXTRAS ticker, same scoping/standalone-
-                    download reasoning as download_form4 -- also a single
-                    bulk download like 13F above, but matched by ticker
-                    symbol directly (FINRA's own file has one, no name-
-                    fuzzing needed). Run via `python main.py
-                    shortinterest`.
+                    interest settlement file (see finra.py) for the entire
+                    scored universe -- also a single bulk download like
+                    13F above, but matched by ticker symbol directly
+                    (FINRA's own file has one, no name-fuzzing needed).
+                    Same age gate as download_form4, keyed off
+                    SHORT_INTEREST_FILE. Run via `python main.py
+                    shortinterest` (`shortinterest overwrite` to force).
 download_eulerpool(): fetch all five of Eulerpool's own per-ticker datasets
                     (analyst grades, fair value, forward EPS/revenue,
                     short-volume, historical EPS estimates -- see that
@@ -347,7 +351,7 @@ root):
                      ib_server.py is already running one, confirmed
                      live). Only actually fetches a ticker whose existing
                      entry is missing or older than
-                     scoring.most_recent_completed_trading_day(), and
+                     scoring.most_recent_expected_ib_bar_date(), and
                      merges into whatever's already on disk rather than
                      replacing it wholesale. Best-effort: skipped
                      entirely, with every other output unaffected, if IB
@@ -365,8 +369,10 @@ root):
 import asyncio
 import csv
 import functools
+import glob
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -390,6 +396,7 @@ from modules.scoring import (
     load_sentiment_scores,
     load_short_interest_scores,
     most_recent_completed_trading_day,
+    most_recent_expected_ib_bar_date,
     rating_for_percentile,
     score_rows,
     to_float,
@@ -607,6 +614,10 @@ FIELDNAMES = [
     # 10-day Trend Score (derive.reconcile_trend) -- an ENTRY FILTER only,
     # not scored: no new long at <= 30, no new short at >= 70.
     "trend",
+    # Sector relative strength vs. market, 60bd trailing, contrarian --
+    # SCORED (see derive.reconcile_sector_relative_strength / FACTOR_WEIGHTS'
+    # "sector_rel_strength" entry).
+    "sectorRelStrength",
     # Equity REITs only (derive.reconcile_reit_ffo): "FFO" when forwardEps/trailingEps/
     # earningsGrowth/epsVolatility are on a FFO-per-share basis, and the trailing FFO/share.
     "earningsBasis", "ffoPerShare",
@@ -643,6 +654,16 @@ SCREEN_ONLY_FIELDNAMES = [
     # FORWARD; every already-archived sorted_screen <date>.csv predates
     # this column and stays without it.
     "simReturn",
+    # Same gap, same fix, found while checking why scoring.sim_prob_above_rank's
+    # backtest IC was null for every archived week: simPriceDistribution.
+    # probAboveCurrentPrice (see the _mc_data merge above) was already in
+    # every row dict at write time but never in this list either. Only
+    # helps GOING FORWARD, same caveat as simReturn above.
+    "probAboveCurrentPrice",
+    # sentiment/institutional/fair_value/guidance factors' own blended
+    # scores (see _with_short_interest's own comment on these four) --
+    # same "only helps going forward" caveat.
+    "sentimentScore", "institutionalScore", "fairValueUpside", "guidanceDirection",
 ]
 # sorted_screen.csv shows sector last instead of right after name.
 SCREEN_FIELDNAMES = [f for f in FIELDNAMES if f != "sector"] + SCREEN_ONLY_FIELDNAMES + ["sector"]
@@ -1269,7 +1290,7 @@ async def download_ib_daily_history(app, tickers, duration="3 M", force=False):
     function on that process's own connection) for what force does to the
     staleness gate below. Only actually fetches a ticker whose
     existing entry is missing or older than
-    most_recent_completed_trading_day() -- IB's paced historical-data
+    most_recent_expected_ib_bar_date() -- IB's paced historical-data
     limit (200 requests/6min, see IBApp.get_ib_historical_bars_async)
     still makes a large stale ticker list take a while, and this runs on
     every `prices`/`all` call, so a day where the data's already current
@@ -1296,7 +1317,7 @@ async def download_ib_daily_history(app, tickers, duration="3 M", force=False):
             existing = json.load(f)
     except FileNotFoundError:
         existing = {}
-    expected = most_recent_completed_trading_day()
+    expected = most_recent_expected_ib_bar_date()
     stale = list(tickers) if force else [t for t in tickers if not existing.get(t) or existing[t][-1]["date"][:10] < expected]
     if not stale:
         print(f"IB daily history already current for all {len(tickers)} candidate ticker(s); skipping IB Gateway fetch")
@@ -1474,7 +1495,7 @@ async def download_ib_hourly_history(app, tickers):
     bars) for `tickers`, via an already-connected `app` -- the hourly
     twin of download_ib_daily_history, same staleness gate (only a
     ticker whose existing entry is missing or older than
-    most_recent_completed_trading_day() gets refetched -- date-only,
+    most_recent_expected_ib_bar_date() gets refetched -- date-only,
     same as the daily check, even though these bars carry a time-of-day
     too: "has at least one bar from the most recent session" is what
     matters here, not which hour), same _merge_bar_series merge-by-date
@@ -1486,7 +1507,7 @@ async def download_ib_hourly_history(app, tickers):
             existing = json.load(f)
     except FileNotFoundError:
         existing = {}
-    expected = most_recent_completed_trading_day()
+    expected = most_recent_expected_ib_bar_date()
     stale = [t for t in tickers if not existing.get(t) or existing[t][-1]["date"][:10] < expected]
     if not stale:
         print(f"IB hourly history already current for all {len(tickers)} candidate ticker(s); skipping IB Gateway fetch")
@@ -1797,6 +1818,9 @@ def recalc(fresh_momentum=False, force_prices=False):
     derive.reconcile_trend(
         data, _load_json_or_empty(DAILY_3MO_HISTORY_FILE), _load_json_or_empty(HOURLY_HISTORY_FILE)
     )
+    # Sector relative strength vs. market, 60bd trailing, contrarian --
+    # scored (see derive.reconcile_sector_relative_strength's own comment).
+    derive.reconcile_sector_relative_strength(data, _load_json_or_empty(DAILY_3MO_HISTORY_FILE))
     # New, deliberately unscored field -- a 1-trading-day-ahead entry-
     # timing read (35h hourly formation, see derive.reconcile_entry_timing's
     # own comment for why this is a different window/horizon from
@@ -1988,6 +2012,19 @@ def write_sorted_screen_csv(data):
             "shortChangePercent": si.get("changePercent"),
             "shortVolumeRatio": si.get("shortVolumeRatio"),
             "analystConsensus": consensus_scores.get(symbol),
+            # Same gap/fix as the four fields above and simReturn/
+            # probAboveCurrentPrice below -- each of these four was already
+            # computed into sentiment_scores/institutional_scores/
+            # fair_value_scores/guidance_scores above, just never written
+            # to the CSV, so modules.backtest.factor_rank_ic could never
+            # check sentiment/institutional/fair_value/guidance against an
+            # archived week at all (always "missing" -> null IC). Only
+            # helps GOING FORWARD, same caveat as simReturn/
+            # probAboveCurrentPrice.
+            "sentimentScore": sentiment_scores.get(symbol),
+            "institutionalScore": institutional_scores.get(symbol),
+            "fairValueUpside": fair_value_scores.get(symbol),
+            "guidanceDirection": guidance_scores.get(symbol),
         }
 
     fieldnames = SCREEN_FIELDNAMES + ["score", "rating"]
@@ -2202,7 +2239,49 @@ def download_prices(force=False):
     recalc(fresh_momentum=True, force_prices=force)
 
 
-def download_short_interest():
+# Shared staleness gate for form4/xbrl/13f/shortinterest (explicit
+# instruction, 2026-10-24): each should auto-refresh whenever its own
+# output file is more than SEC_FINRA_MAX_AGE_BUSINESS_DAYS business days
+# old, the same self-gating download_eulerpool already does (there,
+# EULERPOOL_ALL_MAX_AGE_DAYS, calendar days keyed off GRADES_FILE) -- and,
+# like that one, included in `python main.py all` now instead of being
+# standalone-only, since the gate itself makes it safe to call on every
+# run without hitting these external services needlessly.
+SEC_FINRA_MAX_AGE_BUSINESS_DAYS = 5
+
+
+def _business_days_old(path):
+    """Business days (Mon-Fri, no holiday calendar -- same simplification
+    modules/backtest.py's own trading-day math uses) between <path>'s
+    mtime and now, or None if <path> doesn't exist yet (first run)."""
+    if not os.path.exists(path):
+        return None
+    start = datetime.fromtimestamp(os.path.getmtime(path)).date()
+    today = datetime.now().date()
+    age, d = 0, start
+    while d < today:
+        d += timedelta(days=1)
+        if d.weekday() < 5:
+            age += 1
+    return age
+
+
+def _stale(path, force, label):
+    """True if <path> needs refreshing (missing, or older than
+    SEC_FINRA_MAX_AGE_BUSINESS_DAYS business days) -- prints and returns
+    False otherwise, same skip-message convention download_eulerpool uses
+    for its own cooldown."""
+    if force:
+        return True
+    age = _business_days_old(path)
+    if age is not None and age < SEC_FINRA_MAX_AGE_BUSINESS_DAYS:
+        print(f"{label} refreshed {age} business day(s) ago "
+              f"(< {SEC_FINRA_MAX_AGE_BUSINESS_DAYS}) -- skipping. Pass 'overwrite' to force.")
+        return False
+    return True
+
+
+def download_short_interest(force=False):
     """Fetches FINRA's latest biweekly equity short interest settlement
     file (see finra.fetch_short_interest) for the ENTIRE scored universe
     (explicit instruction, same widened scope as download_form4/
@@ -2210,11 +2289,12 @@ def download_short_interest():
     own file is a single bulk download covering the whole market
     regardless of how many tickers get filtered out of it -- widening
     this just keeps more of SHORT_INTEREST_FILE's local copy populated,
-    not a change in what gets fetched over the wire. A separate download,
-    run on its own via `python main.py shortinterest` rather than folded
-    into download_all -- it hits a different, independently-rate-limited
-    host (FINRA's CDN, not Yahoo Finance), same reasoning as every other
-    standalone fetch in this file."""
+    not a change in what gets fetched over the wire. Self-gated on
+    SHORT_INTEREST_FILE's own age (see _stale) -- safe to call from every
+    `python main.py all` run now, or on its own via `python main.py
+    shortinterest` (`shortinterest overwrite` to force)."""
+    if not _stale(SHORT_INTEREST_FILE, force, "Short interest"):
+        return
     tickers = load_all_tickers(SORTED_SCREEN_CSV)
     if not tickers:
         print(f"No existing {SORTED_SCREEN_CSV} yet; run `python main.py all` first")
@@ -2222,14 +2302,15 @@ def download_short_interest():
     fetch_short_interest(tickers)
 
 
-def download_form4():
+def download_form4(force=False):
     """Fetches SEC EDGAR Form 4 insider-transaction filings (see
     sec_edgar.fetch_form4) for the ENTIRE scored universe (every ticker in
     sorted_screen.csv, not just RATED_FOR_EXTRAS -- explicit instruction).
-    A separate download, run on its own via `python main.py form4` rather
-    than folded into download_all -- it hits a different rate-limited
-    external service (SEC EDGAR, not Yahoo Finance) on its own schedule,
-    same reasoning as social_sentiment.py being a standalone fetch."""
+    Self-gated on FORM4_FILE's own age (see _stale) -- safe to call from
+    every `python main.py all` run now, or on its own via `python main.py
+    form4` (`form4 overwrite` to force)."""
+    if not _stale(FORM4_FILE, force, "Form 4"):
+        return
     tickers = load_all_tickers(SORTED_SCREEN_CSV)
     if not tickers:
         print(f"No existing {SORTED_SCREEN_CSV} yet; run `python main.py all` first")
@@ -2237,11 +2318,15 @@ def download_form4():
     fetch_form4(tickers)
 
 
-def download_xbrl():
+def download_xbrl(force=False):
     """Fetches SEC EDGAR XBRL company facts (see sec_edgar.fetch_xbrl_facts)
     -- multi-year revenue/income/assets/equity/EPS history -- for the
-    ENTIRE scored universe, same scoping and same standalone-download
-    reasoning as download_form4 above. Run via `python main.py xbrl`."""
+    ENTIRE scored universe, same scoping as download_form4 above.
+    Self-gated on XBRL_FACTS_FILE's own age (see _stale) -- safe to call
+    from every `python main.py all` run now, or on its own via `python
+    main.py xbrl` (`xbrl overwrite` to force)."""
+    if not _stale(XBRL_FACTS_FILE, force, "XBRL"):
+        return
     tickers = load_all_tickers(SORTED_SCREEN_CSV)
     if not tickers:
         print(f"No existing {SORTED_SCREEN_CSV} yet; run `python main.py all` first")
@@ -2249,7 +2334,7 @@ def download_xbrl():
     fetch_xbrl_facts(tickers)
 
 
-def download_13f():
+def download_13f(force=False):
     """Fetches SEC's latest quarterly bulk 13F institutional-holdings
     dataset (see sec_edgar.fetch_13f_holdings) for the ENTIRE scored
     universe, matched by company name rather than CIK -- 13F is filed BY
@@ -2259,7 +2344,15 @@ def download_13f():
     filer at once, not one request per ticker, so widening this from
     RATED_FOR_EXTRAS to the full universe costs nothing extra in fetch
     time -- it's just matching more names client-side against data
-    already downloaded. Run via `python main.py 13f`."""
+    already downloaded. Self-gated on THIRTEENF_FILE's own age (see
+    _stale) -- the same SEC_FINRA_MAX_AGE_BUSINESS_DAYS gate as form4/
+    xbrl/shortinterest even though 13F itself only actually changes once a
+    quarter (45 days after quarter-end) -- explicit instruction, same
+    uniform treatment rather than a bespoke cooldown for this one. Safe to
+    call from every `python main.py all` run now, or on its own via
+    `python main.py 13f` (`13f overwrite` to force)."""
+    if not _stale(THIRTEENF_FILE, force, "13F"):
+        return
     try:
         with open(SORTED_SCREEN_CSV, newline="") as f:
             ticker_names = {row["ticker"]: row["name"] for row in csv.DictReader(f) if row.get("name")}
@@ -2634,12 +2727,419 @@ def download_backtest():
           + ", ".join(f"{w['week']} ({sum(g['count'] for g in w['groups'].values())} candidates)" for w in weeks))
 
 
+# Local Postgres mirror (explicit instruction, 2026-10-25) -- see schema.sql
+# at the repo root for the table this writes to. Standard libpq env vars
+# (PGHOST/PGPORT/PGUSER/PGPASSWORD) are honored by psycopg2.connect()
+# automatically when not passed explicitly, so this needs no project-
+# specific connection config of its own; only the database name is
+# hardcoded, matching schema.sql's own "CREATE DATABASE luxsire" step.
+DB_NAME = "luxsire"
+
+
+def _pg_connect(label):
+    """psycopg2 connection to DB_NAME, or None -- prints why and returns
+    None on anything that would stop a db_* step from writing (psycopg2
+    not installed, Postgres unreachable), the shared best-effort entry
+    point every db_* function below uses so `python main.py all` never
+    fails over this. Returns (psycopg2, execute_values, conn)."""
+    try:
+        import psycopg2
+        from psycopg2.extras import execute_values
+    except ImportError:
+        print(f"{label}: psycopg2 not installed (see requirements.txt) -- skipping Postgres mirror")
+        return None
+    try:
+        conn = psycopg2.connect(dbname=DB_NAME)
+    except Exception as exc:
+        print(f"{label}: couldn't connect to Postgres database '{DB_NAME}': {exc} -- skipping Postgres mirror")
+        return None
+    return psycopg2, execute_values, conn
+
+
+def db_save():
+    """Upserts every entry of symbols.json into the `assets` table (see
+    schema.sql: symbol TEXT PRIMARY KEY, data JSONB) of the local `luxsire`
+    Postgres database -- one row per symbol, the symbol's own JSON object
+    as `data`. Best-effort (see _pg_connect) -- never fails the rest of
+    `python main.py all`. Creates the `assets` table itself if it doesn't
+    exist yet (schema.sql's own DDL, inlined) so a fresh luxsire database
+    with no schema applied still works. Run via `python main.py dbsave`,
+    or automatically as the last step of `python main.py all`."""
+    connected = _pg_connect("db_save")
+    if connected is None:
+        return
+    _psycopg2, execute_values, conn = connected
+    try:
+        with open(SYMBOLS_FILE) as f:
+            symbols = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"db_save: couldn't read {SYMBOLS_FILE}: {exc} -- skipping Postgres mirror")
+        conn.close()
+        return
+    rows = [(entry["symbol"], json.dumps(entry)) for entry in symbols if entry.get("symbol")]
+    if not rows:
+        print(f"db_save: no symbols in {SYMBOLS_FILE} -- nothing to save")
+        conn.close()
+        return
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("CREATE TABLE IF NOT EXISTS assets (symbol TEXT PRIMARY KEY, data JSONB NOT NULL)")
+            execute_values(
+                cur,
+                "INSERT INTO assets (symbol, data) VALUES %s "
+                "ON CONFLICT (symbol) DO UPDATE SET data = EXCLUDED.data",
+                rows,
+                template="(%s, %s::jsonb)",
+            )
+        print(f"db_save: upserted {len(rows)} row(s) into {DB_NAME}.assets")
+    except Exception as exc:
+        print(f"db_save: write failed: {exc} -- skipping Postgres mirror")
+    finally:
+        conn.close()
+
+
+def db_save_daily_prices():
+    """Upserts IB's and yfinance's own daily bars into ONE `prices_daily`
+    table (see schema.sql: PRIMARY KEY (symbol, provider, date), `ohlcv`
+    JSONB) -- explicit instruction, 2026-10-25: a single table
+    distinguished by `provider` + `date`, one JSONB column for the whole
+    OHLCV payload rather than separate nullable open/high/low/close/volume
+    columns, since IB's own bars (DAILY_3MO_HISTORY_FILE) carry the full
+    set while yfinance's own daily series (PRICE_HISTORY_FILE) is
+    close-only -- a fixed-column schema would leave most of one
+    provider's row empty.
+
+    Best-effort (see _pg_connect) -- never fails the rest of `python
+    main.py all`. Creates the table itself if it doesn't exist yet
+    (schema.sql's own DDL, inlined). Run via `python main.py
+    dbsavedaily`, or automatically as part of `python main.py all`."""
+    connected = _pg_connect("db_save_daily_prices")
+    if connected is None:
+        return
+    _psycopg2, execute_values, conn = connected
+
+    def _rows(path, provider, ohlcv_keys):
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"db_save_daily_prices: couldn't read {path}: {exc} -- skipping {provider}")
+            return []
+        out = []
+        for ticker, bars in data.items():
+            for b in bars or []:
+                d = (b.get("date") or "")[:10]
+                if not d:
+                    continue
+                out.append((ticker, provider, d, json.dumps({k: b.get(k) for k in ohlcv_keys})))
+        return out
+
+    rows = _rows(DAILY_3MO_HISTORY_FILE, "ib", ("open", "high", "low", "close", "volume"))
+    rows += _rows(PRICE_HISTORY_FILE, "yfinance", ("close",))
+    if not rows:
+        print("db_save_daily_prices: nothing to save")
+        conn.close()
+        return
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS prices_daily ("
+                "symbol TEXT NOT NULL, provider TEXT NOT NULL, date DATE NOT NULL, ohlcv JSONB NOT NULL, "
+                "PRIMARY KEY (symbol, provider, date))"
+            )
+            execute_values(
+                cur,
+                "INSERT INTO prices_daily (symbol, provider, date, ohlcv) VALUES %s "
+                "ON CONFLICT (symbol, provider, date) DO UPDATE SET ohlcv = EXCLUDED.ohlcv",
+                rows,
+                template="(%s, %s, %s, %s::jsonb)",
+                page_size=1000,
+            )
+        print(f"db_save_daily_prices: upserted {len(rows)} row(s) into {DB_NAME}.prices_daily")
+    except Exception as exc:
+        print(f"db_save_daily_prices: write failed: {exc} -- skipping Postgres mirror")
+    finally:
+        conn.close()
+
+
+def db_save_hourly_prices():
+    """Upserts IB's own hourly bars (HOURLY_HISTORY_FILE) into their own
+    `prices_hourly` table (see schema.sql: PRIMARY KEY (symbol, provider,
+    ts), `ohlcv` JSONB) -- explicit instruction, 2026-10-25: same shape as
+    prices_daily but its own table, since hourly bars are a different
+    grain (TIMESTAMP, not DATE). IB is the only provider today, but the
+    `provider` column is kept for symmetry with prices_daily rather than
+    assuming it always will be.
+
+    Best-effort (see _pg_connect) -- never fails the rest of `python
+    main.py all`. Creates the table itself if it doesn't exist yet
+    (schema.sql's own DDL, inlined). Run via `python main.py
+    dbsavehourly`, or automatically as part of `python main.py all`."""
+    connected = _pg_connect("db_save_hourly_prices")
+    if connected is None:
+        return
+    _psycopg2, execute_values, conn = connected
+    try:
+        with open(HOURLY_HISTORY_FILE) as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"db_save_hourly_prices: couldn't read {HOURLY_HISTORY_FILE}: {exc} -- skipping Postgres mirror")
+        conn.close()
+        return
+    rows = []
+    for ticker, bars in data.items():
+        for b in bars or []:
+            ts = b.get("date")
+            if not ts:
+                continue
+            ohlcv = {k: b.get(k) for k in ("open", "high", "low", "close", "volume")}
+            rows.append((ticker, "ib", ts, json.dumps(ohlcv)))
+    if not rows:
+        print("db_save_hourly_prices: nothing to save")
+        conn.close()
+        return
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS prices_hourly ("
+                "symbol TEXT NOT NULL, provider TEXT NOT NULL, ts TIMESTAMP NOT NULL, ohlcv JSONB NOT NULL, "
+                "PRIMARY KEY (symbol, provider, ts))"
+            )
+            execute_values(
+                cur,
+                "INSERT INTO prices_hourly (symbol, provider, ts, ohlcv) VALUES %s "
+                "ON CONFLICT (symbol, provider, ts) DO UPDATE SET ohlcv = EXCLUDED.ohlcv",
+                rows,
+                template="(%s, %s, %s, %s::jsonb)",
+                page_size=1000,
+            )
+        print(f"db_save_hourly_prices: upserted {len(rows)} row(s) into {DB_NAME}.prices_hourly")
+    except Exception as exc:
+        print(f"db_save_hourly_prices: write failed: {exc} -- skipping Postgres mirror")
+    finally:
+        conn.close()
+
+
+# Matches both "sorted_screen 20261023.csv"/"recommendations 20261023.json"
+# (space) and "sorted_screen_20260822.csv"/"recommendations_20260822.json"
+# (underscore) -- HISTORY_DIR has used both separators over time (see
+# modules.backtest._HISTORY_RE, the same dual pattern for sorted_screen).
+_HISTORY_DATE_RE = re.compile(r"[ _](\d{4})(\d{2})(\d{2})\.")
+
+
+def _history_dates(glob_prefix):
+    """{date_iso: path}, one per HISTORY_DIR file matching "<glob_prefix>
+    [ _]<YYYYMMDD>.<ext>", newest kept on a filename collision (shouldn't
+    happen in practice -- both separators have never coexisted for the
+    same date)."""
+    out = {}
+    for path in glob.glob(os.path.join(HISTORY_DIR, f"{glob_prefix}*")):
+        m = _HISTORY_DATE_RE.search(os.path.basename(path))
+        if m:
+            out[f"{m.group(1)}-{m.group(2)}-{m.group(3)}"] = path
+    return out
+
+
+def _replace_by_date(cur, table, rows, date_idx=0):
+    """Deletes every existing row of <table> whose `date` matches one
+    present in `rows` (rows[i][date_idx]) -- explicit instruction,
+    2026-10-25: "records must be deleted and inserted when the date is
+    the same, or just inserted when it's a new date." ON CONFLICT DO
+    UPDATE alone can't remove a row for a ticker that dropped out of that
+    date's universe since the last save (it only ever touches keys
+    present in the NEW data); a delete-then-insert for every date this
+    call actually touches does, while a genuinely new date has nothing to
+    delete and just inserts. `table` is always one of this file's own
+    hardcoded table names, never user input."""
+    dates = sorted({r[date_idx] for r in rows})
+    if dates:
+        cur.execute(f"DELETE FROM {table} WHERE date = ANY(%s)", (dates,))
+
+
+def db_save_sorted_screen_history():
+    """Upserts every archived weekly data/output/history/sorted_screen
+    <date>.csv snapshot into `sorted_screen_history` (see schema.sql:
+    PRIMARY KEY (date, symbol), `data` JSONB) -- one row per (date,
+    ticker), that ticker's whole CSV row as `data`. Explicit instruction,
+    2026-10-25: lets the kind of factor-IC/sector check this session has
+    been doing with one-off Python scripts be run directly in SQL
+    instead.
+
+    Best-effort (see _pg_connect) -- never fails the rest of `python
+    main.py all`. Creates the table itself if it doesn't exist yet
+    (schema.sql's own DDL, inlined). Re-running an already-saved date
+    deletes that date's rows and inserts fresh ones (see _replace_by_date
+    -- a ticker that dropped out of that date's universe since the last
+    save doesn't linger as a stale row); a new date just inserts. Run via
+    `python main.py dbsavescreenhistory`, or automatically as part of
+    `python main.py all`."""
+    connected = _pg_connect("db_save_sorted_screen_history")
+    if connected is None:
+        return
+    _psycopg2, execute_values, conn = connected
+    rows = []
+    for date_iso, path in sorted(_history_dates("sorted_screen").items()):
+        try:
+            with open(path, newline="") as f:
+                for r in csv.DictReader(f):
+                    if r.get("ticker"):
+                        rows.append((date_iso, r["ticker"], json.dumps(r)))
+        except OSError as exc:
+            print(f"db_save_sorted_screen_history: couldn't read {path}: {exc} -- skipping that date")
+    if not rows:
+        print("db_save_sorted_screen_history: nothing to save")
+        conn.close()
+        return
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS sorted_screen_history ("
+                "date DATE NOT NULL, symbol TEXT NOT NULL, data JSONB NOT NULL, PRIMARY KEY (date, symbol))"
+            )
+            _replace_by_date(cur, "sorted_screen_history", rows)
+            execute_values(
+                cur,
+                "INSERT INTO sorted_screen_history (date, symbol, data) VALUES %s",
+                rows,
+                template="(%s, %s, %s::jsonb)",
+                page_size=1000,
+            )
+        print(f"db_save_sorted_screen_history: saved {len(rows)} row(s) into {DB_NAME}.sorted_screen_history")
+    except Exception as exc:
+        print(f"db_save_sorted_screen_history: write failed: {exc} -- skipping Postgres mirror")
+    finally:
+        conn.close()
+
+
+def db_save_recommendations_history():
+    """Upserts every archived weekly data/output/history/recommendations
+    <date>.json snapshot's own `candidates` array into
+    `recommendations_history` (see schema.sql: PRIMARY KEY (date, symbol),
+    `data` JSONB) -- one row per (date, ticker), that candidate's whole
+    entry as `data`. Same reasoning/conventions as
+    db_save_sorted_screen_history (explicit instruction, 2026-10-25, both
+    added together).
+
+    Best-effort (see _pg_connect) -- never fails the rest of `python
+    main.py all`. Creates the table itself if it doesn't exist yet
+    (schema.sql's own DDL, inlined). Re-running an already-saved date
+    deletes that date's rows and inserts fresh ones (see _replace_by_date);
+    a new date just inserts. Run via `python main.py
+    dbsaverecommendationshistory`, or automatically as part of `python
+    main.py all`."""
+    connected = _pg_connect("db_save_recommendations_history")
+    if connected is None:
+        return
+    _psycopg2, execute_values, conn = connected
+    rows = []
+    for date_iso, path in sorted(_history_dates("recommendations").items()):
+        try:
+            with open(path) as f:
+                candidates = (json.load(f) or {}).get("candidates") or []
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"db_save_recommendations_history: couldn't read {path}: {exc} -- skipping that date")
+            continue
+        for c in candidates:
+            if c.get("ticker"):
+                rows.append((date_iso, c["ticker"], json.dumps(c)))
+    if not rows:
+        print("db_save_recommendations_history: nothing to save")
+        conn.close()
+        return
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS recommendations_history ("
+                "date DATE NOT NULL, symbol TEXT NOT NULL, data JSONB NOT NULL, PRIMARY KEY (date, symbol))"
+            )
+            _replace_by_date(cur, "recommendations_history", rows)
+            execute_values(
+                cur,
+                "INSERT INTO recommendations_history (date, symbol, data) VALUES %s",
+                rows,
+                template="(%s, %s, %s::jsonb)",
+                page_size=1000,
+            )
+        print(f"db_save_recommendations_history: saved {len(rows)} row(s) into {DB_NAME}.recommendations_history")
+    except Exception as exc:
+        print(f"db_save_recommendations_history: write failed: {exc} -- skipping Postgres mirror")
+    finally:
+        conn.close()
+
+
+def db_save_backtest_history():
+    """Upserts BACKTEST_FILE's own per-week ticker breakdown into
+    `backtest_history` (see schema.sql: PRIMARY KEY (date, symbol, model),
+    `data` JSONB) -- one row per (week, ticker, model), where model is
+    'actual' (week['tickers'], the archived model's real rating that
+    week) or 'current' (week['currentModel']['tickers'], today's
+    scoring.py rescored over that same week's data -- see
+    modules.backtest._rescore_current_model). Explicit instruction,
+    2026-10-25.
+
+    Best-effort (see _pg_connect) -- never fails the rest of `python
+    main.py all`. Creates the table itself if it doesn't exist yet
+    (schema.sql's own DDL, inlined). Re-running an already-saved date
+    deletes that date's rows (both models) and inserts fresh ones (see
+    _replace_by_date); a new date just inserts. Run via `python main.py
+    dbsavebacktesthistory`, or automatically as part of `python main.py
+    all` (right after download_backtest, so it reflects the backtest just
+    rebuilt)."""
+    connected = _pg_connect("db_save_backtest_history")
+    if connected is None:
+        return
+    _psycopg2, execute_values, conn = connected
+    try:
+        with open(BACKTEST_FILE) as f:
+            weeks = (json.load(f) or {}).get("weeks") or []
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"db_save_backtest_history: couldn't read {BACKTEST_FILE}: {exc} -- skipping Postgres mirror")
+        conn.close()
+        return
+    rows = []
+    for w in weeks:
+        date_iso = w.get("week")
+        if not date_iso:
+            continue
+        for t in w.get("tickers") or []:
+            if t.get("ticker"):
+                rows.append((date_iso, t["ticker"], "actual", json.dumps(t)))
+        for t in (w.get("currentModel") or {}).get("tickers") or []:
+            if t.get("ticker"):
+                rows.append((date_iso, t["ticker"], "current", json.dumps(t)))
+    if not rows:
+        print("db_save_backtest_history: nothing to save")
+        conn.close()
+        return
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS backtest_history ("
+                "date DATE NOT NULL, symbol TEXT NOT NULL, model TEXT NOT NULL, data JSONB NOT NULL, "
+                "PRIMARY KEY (date, symbol, model))"
+            )
+            _replace_by_date(cur, "backtest_history", rows)
+            execute_values(
+                cur,
+                "INSERT INTO backtest_history (date, symbol, model, data) VALUES %s",
+                rows,
+                template="(%s, %s, %s, %s::jsonb)",
+                page_size=1000,
+            )
+        print(f"db_save_backtest_history: saved {len(rows)} row(s) into {DB_NAME}.backtest_history")
+    except Exception as exc:
+        print(f"db_save_backtest_history: write failed: {exc} -- skipping Postgres mirror")
+    finally:
+        conn.close()
+
+
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "prices"
     if mode == "all":
         # `all overwrite` bypasses IB_REFRESH_STATE_FILE's 3h cooldown --
         # see download_all's own overwrite param. The only command that can.
-        download_all(overwrite=(len(sys.argv) > 2 and sys.argv[2] == "overwrite"))
+        _overwrite = len(sys.argv) > 2 and sys.argv[2] == "overwrite"
+        download_all(overwrite=_overwrite)
         # Eulerpool downloads (explicit instruction) -- own blanket 2-day
         # cooldown inside download_eulerpool itself (EULERPOOL_ALL_MAX_AGE_
         # DAYS), so this is safe to call on every `all` run: it no-ops
@@ -2647,6 +3147,16 @@ if __name__ == "__main__":
         # overwrite` forces it through the same way it forces the IB
         # refresh through, above.
         download_eulerpool()
+        # SEC EDGAR Form 4/XBRL/13F + FINRA short interest (explicit
+        # instruction, 2026-10-24) -- each self-gated on its own output
+        # file's age (see _stale/SEC_FINRA_MAX_AGE_BUSINESS_DAYS), so, like
+        # Eulerpool above, safe to call on every `all` run: a no-op unless
+        # that dataset is more than 5 business days stale. `all overwrite`
+        # forces all four through regardless of age.
+        download_form4(force=_overwrite)
+        download_xbrl(force=_overwrite)
+        download_13f(force=_overwrite)
+        download_short_interest(force=_overwrite)
         # Account performance Flex Query (explicit instruction): same as
         # `python ib_server.py performance` -- IBKR's Flex web service, not IB
         # Gateway -- which also saves the raw statement as Results.xml.
@@ -2660,6 +3170,29 @@ if __name__ == "__main__":
         _rc = subprocess.run([sys.executable, os.path.join(_repo, "ib_server.py"), "performance"], cwd=_repo).returncode
         if _rc != 0:
             print(f"Account performance Flex Query did not complete (exit {_rc}) -- portfolio_performance.json left as it was")
+        # Local Postgres mirror (explicit instruction, 2026-10-25) -- last
+        # step of `all`, best-effort (see db_save/db_save_daily_prices/
+        # db_save_hourly_prices/db_save_sorted_screen_history/
+        # db_save_recommendations_history/db_save_backtest_history's own
+        # docstrings).
+        db_save()
+        db_save_daily_prices()
+        db_save_hourly_prices()
+        db_save_sorted_screen_history()
+        db_save_recommendations_history()
+        db_save_backtest_history()
+    elif mode == "dbsave":
+        db_save()
+    elif mode == "dbsavedaily":
+        db_save_daily_prices()
+    elif mode == "dbsavehourly":
+        db_save_hourly_prices()
+    elif mode == "dbsavescreenhistory":
+        db_save_sorted_screen_history()
+    elif mode == "dbsaverecommendationshistory":
+        db_save_recommendations_history()
+    elif mode == "dbsavebacktesthistory":
+        db_save_backtest_history()
     elif mode == "download":
         download(sys.argv[2:] if len(sys.argv) > 2 else None)
     elif mode in ("recalc", "rescore"):
@@ -2667,11 +3200,11 @@ if __name__ == "__main__":
     elif mode == "prices":
         download_prices(force=(len(sys.argv) > 2 and sys.argv[2] == "overwrite"))
     elif mode == "form4":
-        download_form4()
+        download_form4(force=(len(sys.argv) > 2 and sys.argv[2] == "overwrite"))
     elif mode == "xbrl":
-        download_xbrl()
+        download_xbrl(force=(len(sys.argv) > 2 and sys.argv[2] == "overwrite"))
     elif mode == "13f":
-        download_13f()
+        download_13f(force=(len(sys.argv) > 2 and sys.argv[2] == "overwrite"))
     elif mode == "eulerpool":
         download_eulerpool()
     elif mode == "transcripts":
@@ -2679,7 +3212,7 @@ if __name__ == "__main__":
     elif mode == "guidance":
         download_guidance()
     elif mode == "shortinterest":
-        download_short_interest()
+        download_short_interest(force=(len(sys.argv) > 2 and sys.argv[2] == "overwrite"))
     elif mode == "ibprices":
         download_ib_prices()
     elif mode == "ibhprices":

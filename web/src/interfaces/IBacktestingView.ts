@@ -99,12 +99,16 @@ export interface GroupStats {
 // blocked on BOTH sides (unlike every other reason here, which is
 // side-specific), catching names frozen at/near an acquisition price
 // (see modules/derive.py's reconcile_price_volatility).
-export type GateReason = 'sim_return' | 'daily_move' | 'trend' | 'growth' | 'earnings' | 'low_vol' | 'sector_limit' | 'theme_limit' | 'style_limit'
+// daily_move is NOT one of these -- the daily-move gate was removed from
+// the backtest (user request, 2026-10-21): it's a live-only, fresh-entry
+// gate (RecommendationsView.tsx/ib_server.py/portfolio_optimizer.py still
+// have it), not something modules/backtest.py's _long_gate_reasons/
+// _short_gate_reasons can fire anymore.
+export type GateReason = 'sim_return' | 'trend' | 'growth' | 'earnings' | 'low_vol' | 'sector_limit' | 'theme_limit' | 'style_limit'
 
 export const GATE_REASON_LABEL: Record<GateReason, string> = {
   sim_return: 'Simulation return (wrong direction)',
-  daily_move: 'Daily move beyond ±1σ (3-month)',
-  trend: 'Trend filter (no long ≤30, no short ≥70)',
+  trend: 'Trend filter (no long <20, no short >80)',
   growth: 'Revenue growth too strong to short (>10%)',
   earnings: 'Earnings within the week',
   low_vol: 'Volatility too low (<5% annualized, likely acquisition-capped)',

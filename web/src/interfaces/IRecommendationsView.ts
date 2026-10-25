@@ -184,6 +184,13 @@ export interface Candidate {
   // 10-day Trend Score (modules/derive.py's reconcile_trend), 0-100 -- an
   // entry FILTER only (no long <= 30, no short >= 70), not scored.
   trend?: number | null
+  // Sector relative strength vs. market, 60 trading days trailing (see
+  // modules/derive.py's reconcile_sector_relative_strength) -- the
+  // sector's own trailing return minus the equal-weighted market's,
+  // shared by every ticker in that sector. CONTRARIAN and SCORED (2% in
+  // every FACTOR_WEIGHTS column): a sector that outperformed tends to
+  // underperform afterward, so a LOWER value is better for a Long.
+  sectorRelStrength?: number | null
 }
 
 export interface RecommendationsData {

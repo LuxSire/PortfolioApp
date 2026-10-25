@@ -57,7 +57,10 @@ export default function PortfolioPnlHistogram({ values, var95, var99, bins = 24 
   }
   // Bin midpoint doubles as both the Bar's x position (numeric XAxis, same
   // $ scale the ReferenceLines below use) and the Tooltip's own label.
-  const data = counts.map((count, i) => ({ mid: min + width * (i + 0.5), count }))
+  // pct = this bin's share of all observed days, not a raw count -- explicit
+  // instruction: the Y axis reads in % of observations, independent of how
+  // many trading days this book happens to have history for.
+  const data = counts.map((count, i) => ({ mid: min + width * (i + 0.5), count, pct: (count / values.length) * 100 }))
   const meanPnl = mean(values)
   const medianPnl = median(values)
 
@@ -67,7 +70,7 @@ export default function PortfolioPnlHistogram({ values, var95, var99, bins = 24 
       <p className="status-row">
         {values.length} trading days of this book's CURRENT positions (today's exact sizes applied to each day's
         actual historical close — same series Portfolio Vol./VaR 95%/VaR 99% above summarize) — each bar is one $
-        bucket's day count. Mean {fmtMoneyShort(meanPnl)}, median {fmtMoneyShort(medianPnl)}.
+        bucket's share of all observed days. Mean {fmtMoneyShort(meanPnl)}, median {fmtMoneyShort(medianPnl)}.
       </p>
       <div className="chart-wrap chart-wrap-full-bleed">
         <ResponsiveContainer width="100%" height={240}>
@@ -82,9 +85,15 @@ export default function PortfolioPnlHistogram({ values, var95, var99, bins = 24 
               axisLine={false}
               tickLine={false}
             />
-            <YAxis tick={CHART_TICK_STYLE} axisLine={false} tickLine={false} allowDecimals={false} width={28} />
+            <YAxis
+              tick={CHART_TICK_STYLE}
+              axisLine={false}
+              tickLine={false}
+              width={36}
+              tickFormatter={(v: number) => `${v}%`}
+            />
             <Tooltip
-              formatter={(v: number) => [v, 'Days']}
+              formatter={(v: number, _name, item) => [`${v.toFixed(1)}% (${item.payload.count} days)`, '% of days']}
               labelFormatter={(v: number) => fmtMoneyShort(v)}
               contentStyle={{
                 background: 'var(--surface-2)',
@@ -93,7 +102,7 @@ export default function PortfolioPnlHistogram({ values, var95, var99, bins = 24 
                 fontFamily: CHART_FONT,
               }}
             />
-            <Bar dataKey="count" fill="var(--line)" isAnimationActive={false} />
+            <Bar dataKey="pct" fill="var(--line)" isAnimationActive={false} />
             <ReferenceLine
               x={meanPnl}
               stroke="var(--focus)"

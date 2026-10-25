@@ -270,7 +270,7 @@ from modules.news_sentiment import (
     strip_boilerplate,
 )
 from modules.eulerpool import FAIR_VALUE_FILE, FORWARD_EPS_FILE, GRADES_FILE, SHORT_VOLUME_FILE
-from modules.scoring import FACTOR_WEIGHTS, most_recent_completed_trading_day
+from modules.scoring import FACTOR_WEIGHTS, most_recent_completed_trading_day, most_recent_expected_ib_bar_date
 from modules.sec_edgar import FORM4_FILE, THIRTEENF_FILE, THIRTEENF_HOLDERS_FILE, XBRL_FACTS_FILE
 from modules.social_sentiment import SENTIMENT_FILE
 from modules.theme_classifier import TAXONOMY_FILE, TICKER_THEMES_FILE
@@ -1182,7 +1182,7 @@ async def refresh_daily_history_on_demand(log_fn=None, tickers=None, overwrite=F
     """POST /api/admin/refresh-ib-daily (see _handle_refresh_ib_daily) --
     runs main.py's own download_ib_daily_history logic (same staleness
     gate: only a ticker whose existing bar is missing or older than
-    most_recent_completed_trading_day() actually gets refetched) on THIS
+    most_recent_expected_ib_bar_date() actually gets refetched) on THIS
     process's already-connected clientId-0 IB Gateway connection, instead
     of main.py opening a second one itself. Exists because IB Gateway
     refuses a second simultaneous API connection while this server is
@@ -1255,7 +1255,7 @@ async def refresh_daily_history_on_demand(log_fn=None, tickers=None, overwrite=F
             existing = json.load(f)
     except FileNotFoundError:
         existing = {}
-    expected = most_recent_completed_trading_day()
+    expected = most_recent_expected_ib_bar_date()
     stale = list(tickers) if force else [t for t in tickers if not existing.get(t) or existing[t][-1]["date"][:10] < expected]
     if not stale:
         if log_fn:
@@ -1306,7 +1306,7 @@ async def refresh_hourly_history_on_demand(log_fn=None, tickers=None, overwrite=
             existing = json.load(f)
     except FileNotFoundError:
         existing = {}
-    expected = most_recent_completed_trading_day()
+    expected = most_recent_expected_ib_bar_date()
     stale = [t for t in tickers if not existing.get(t) or existing[t][-1]["date"][:10] < expected]
     if not stale:
         if log_fn:
@@ -1573,7 +1573,7 @@ async def open_orders_loop():
 from types import SimpleNamespace  # noqa: E402
 from zoneinfo import ZoneInfo  # noqa: E402
 
-from modules.backtest import RESTRICTED_PCT_4, TAKE_PROFIT_LIMIT_SD, TAKE_PROFIT_TRIGGER_SD  # noqa: E402
+from modules.backtest import RESTRICTED_PCT_2, TAKE_PROFIT_LIMIT_SD, TAKE_PROFIT_TRIGGER_SD  # noqa: E402
 from modules.sector_groups import get_sector_group  # noqa: E402
 from modules.derive import DAILY_MOVE_MIN_DAYS, DAILY_MOVE_SD_DAYS  # noqa: E402
 
@@ -1621,9 +1621,19 @@ def _tp_log(entry):
     line = json.dumps(entry)
     print(f"take-profit: {line}")
     verb = "Would place (dry run)" if entry.get("dryRun") else ("Placed" if entry.get("placed") else "FAILED to place")
-    label = "CLOSING TRADE: " if entry.get("tradeType") == "closing trade" else ""
+    label = {"closing trade": "CLOSING TRADE: ", "entry": "ENTRY: "}.get(entry.get("tradeType"), "")
+    # Entry orders carry a Sharpe gain (updatedSharpe - currentSharpe, see
+    # _tp_entry_scan's Sharpe-improvement gate) -- shown in the feed so it's
+    # visible WHY this trade was sent, not just that it was.
+    sharpe_txt = ""
+    if entry.get("updatedSharpe") is not None:
+        cur = entry.get("currentSharpe")
+        gain = entry.get("sharpeGain")
+        cur_txt = "n/a" if cur is None else f"{cur:.2f}"
+        gain_txt = "" if gain is None else f", +{gain:.2f}"
+        sharpe_txt = f" (Sharpe {cur_txt} -> {entry['updatedSharpe']:.2f}{gain_txt})"
     _tp_event("order", f"{label}{verb} {entry.get('action')} {entry.get('quantity')} {entry.get('ticker')} LMT "
-                       f"{entry.get('limit')}", order=entry)
+                       f"{entry.get('limit')}{sharpe_txt}", order=entry)
     with open(TAKE_PROFIT_LOG_FILE, "a") as f:
         f.write(line + "\n")
 
@@ -1685,46 +1695,60 @@ def _tp_all_ratings():
     return _tp_ratings["ratings"]
 
 
-# ---- Entry signals: LOG ONLY, never sent ---------------------------------
-# Explicit instruction (2026-10-03): in the same 10-minute loop, scan every
-# Strong Buy / Strong Sell that is NOT blocked (same gates as the
-# Recommendations tab: _passes_long_gates/_passes_short_gates incl. trend,
+# ---- Entry signals: gated by a Sharpe-improvement check, then SENT -------
+# Explicit instruction (2026-10-03, revised 2026-10-23): in the same 10-minute
+# loop, scan every Strong Buy / Strong Sell that is NOT blocked (same gates as
+# the Recommendations tab: _passes_long_gates/_passes_short_gates incl. trend,
 # earnings, low-vol, growth, plus the sim-return gate; the daily-move gate is
 # replaced by the live move test below) -- but ONLY while the portfolio beta is
 # inside +/-ENTRY_BETA_BAND (Positions page definition: sum(value x beta) / sum
 # |value|, missing beta = 1).
-# Candidate universe (explicit instruction, 2026-10-15, widened from 2.5% to
-# 5% same day): restricted to the "5% portfolio" -- the same RESTRICTED_PCT_4
-# cut modules/backtest.py's entryRuleRestricted4 uses (RecommendationsView.tsx's
-# in25RestrictedPortfolio is still the 2.5% cut -- that one wasn't asked to
-# change) -- i.e. a Strong Buy in the best 5% / Strong Sell in the worst 5%
-# of sorted_screen.csv's own score ranking (that file is already written in
-# ascending-score order by main.py's write_sorted_screen_csv, so this is
-# just the row's own file-order index / n, same as recommendations.py's
-# percentile_by_ticker -- no need to re-sort). Replaces the old "any Strong
-# Buy/Strong Sell" universe, which let a borderline (just-crossed-the-10%-
-# cut) name trigger an entry same as a top-of-book one.
-# Trigger (explicit instruction, 2026-10-15): a BAND, not an open-ended
-# threshold -- a Strong Buy qualifies when the live move is between
-# -ENTRY_TRIGGER_SD_MAX and -ENTRY_TRIGGER_SD_MIN sd vs. the previous
-# close, a Strong Sell between +ENTRY_TRIGGER_SD_MIN and
-# +ENTRY_TRIGGER_SD_MAX. Deliberately decoupled from TAKE_PROFIT_TRIGGER_SD
-# (1.4sd, used for take-profit EXITS only, unchanged) -- a move beyond
-# ENTRY_TRIGGER_SD_MAX is no longer a new-entry candidate here (it's
-# treated as already having run too far, not a fresh setup). The old 1-hour
-# stability test (moved <= TAKE_PROFIT_MAX_STEP_SD in the last hour) is
-# REMOVED for entries (explicit instruction, 2026-10-16: not needed once the
-# trigger itself is a tight band -- take-profit EXITS still use it,
-# unchanged). The order that
-# WOULD be entered is logged at previous close -/+ LIMIT sd (Buy / Sell
-# short); if the price is already beyond that level it rests on the passive
-# quote instead (bid for a Buy, ask for a Sell). Size: see ENTRY_TARGET_PCT /
-# ENTRY_MAX_PRICE_PCT below. ENTRY_SENDS_ORDERS is a constant False and
-# nothing in this block calls place_order -- these are never transmitted,
-# whatever AUTO_TAKE_PROFIT_DRY_RUN says. Held tickers are skipped (no adding
-# to an open position); one signal per ticker per day.
-ENTRY_SENDS_ORDERS = False
-ENTRY_BETA_BAND = 0.25
+# Candidate universe (explicit instruction, 2026-10-23, narrowed from 5% back
+# to 2.5%): restricted to the "2.5% portfolio" -- RESTRICTED_PCT_2, the same
+# cut RecommendationsView.tsx's in25RestrictedPortfolio and
+# modules/backtest.py's entryRuleRestricted2 use -- i.e. a Strong Buy in the
+# best 2.5% / Strong Sell in the worst 2.5% of sorted_screen.csv's own score
+# ranking (that file is already written in ascending-score order by main.py's
+# write_sorted_screen_csv, so this is just the row's own file-order index / n,
+# same as recommendations.py's percentile_by_ticker -- no need to re-sort).
+# Never a ticker already held (no adding to an open position).
+# Trigger (explicit instruction, 2026-10-23, replaces the old
+# ENTRY_TRIGGER_SD_MIN/_MAX band): a single-sided cap, not a band -- the live
+# move FAVOURING the position (a Strong Buy trading below its previous close,
+# a Strong Sell trading above it) must be no more than ENTRY_TRIGGER_SD_MAX
+# sd; there's no floor any more, so a candidate that hasn't moved favourably
+# at all yet still qualifies (zero move is not "no setup", it just means
+# nothing to react to is needed first). A move AGAINST the position doesn't
+# count against this cap -- it still has to clear every other gate, including
+# the Sharpe check below, on its own merits. Deliberately decoupled from
+# TAKE_PROFIT_TRIGGER_SD (1.4sd, take-profit EXITS only, unchanged) -- a
+# favourable move beyond ENTRY_TRIGGER_SD_MAX is treated as already having run
+# too far, not a fresh setup.
+# Sharpe gate (explicit instruction, 2026-10-23): the single biggest change --
+# a candidate that clears every gate above still only gets SENT when adding
+# its exact order size to the account's current book would both IMPROVE the
+# portfolio Sharpe ratio and leave it positive. Same Expected Return/
+# Volatility/Sharpe formula as RecommendationsView.tsx's own position-sizer
+# card (see _tp_sizer_sharpe below) -- "the same check the recommendation
+# card runs," computed here against the account's REAL current positions
+# instead of whatever's on screen. When there's no current Sharpe to compare
+# against (e.g. the book is empty), only "positive" is required.
+# The order that passes every gate would be sent at previous close -/+ LIMIT
+# sd (Buy / Sell short); if the price is already beyond that level it rests
+# on the passive quote instead (bid for a Buy, ask for a Sell). Size: see
+# ENTRY_TARGET_PCT/ENTRY_MAX_PRICE_PCT below. Kill switches: AUTO_ENTRY_TRADES=0
+# in .env disables the scan's sending path entirely (candidates are still
+# scanned and logged as "considered"/"recommended"); AUTO_ENTRY_TRADES_DRY_RUN
+# logs what WOULD be sent without transmitting -- same two-switch convention
+# as AUTO_CLOSING_TRADES/AUTO_TAKE_PROFIT_DRY_RUN. DRY_RUN defaults ON here
+# (explicit instruction, 2026-10-23, after ALB got actually entered live the
+# first day this ran: entries are a recommendation only -- "it was effectively
+# entered. that's wrong" -- unlike take-profit/closing trades, which stay
+# live by default). Set AUTO_ENTRY_TRADES_DRY_RUN=0 in .env to actually send.
+# One order attempt per ticker per day either way.
+AUTO_ENTRY_TRADES_ENABLED = os.getenv("AUTO_ENTRY_TRADES", "1") != "0"
+AUTO_ENTRY_TRADES_DRY_RUN = os.getenv("AUTO_ENTRY_TRADES_DRY_RUN", "1") == "1"
+ENTRY_BETA_BAND = 0.5
 # Explicit instruction: a signal the beta rule would block is still logged (betaBlocked=True,
 # shown as "beta-blocked" in the activity feed) so it can be reviewed; every other gate still applies.
 # Exposure rules (explicit instruction, 2026-10-03), on top of the beta rule:
@@ -1752,11 +1776,12 @@ ENTRY_INDUSTRY_NET_LIMIT_SHORT = 0.03
 # below -ENTRY_THEME_NET_LIMIT. Multi-theme tickers count fully in each theme; untagged
 # tickers in none. Mirrors modules/backtest.py NET_LIMIT_THEME.
 ENTRY_THEME_NET_LIMIT = 0.05
-# Entry trigger band (explicit instruction, 2026-10-15) -- see the block
-# comment above for why this replaced the old open-ended TAKE_PROFIT_TRIGGER_SD
-# threshold for NEW entries specifically (take-profit exits are unaffected).
-ENTRY_TRIGGER_SD_MIN = 0.2
-ENTRY_TRIGGER_SD_MAX = 0.8
+# Entry trigger cap (explicit instruction, 2026-10-23) -- see the block
+# comment above: a favourable move beyond this many sd is too late to chase,
+# but there's no floor any more (replaces the old ENTRY_TRIGGER_SD_MIN/_MAX
+# band). Take-profit exits are unaffected (TAKE_PROFIT_TRIGGER_SD).
+ENTRY_TRIGGER_SD_MAX = 0.5
+ENTRY_SHARPE_DROP_TOLERANCE_PCT = 0.01  # a trade that drops Sharpe by less than 1% still counts as good (explicit instruction, 2026-10-23)
 # Size (explicit instruction, 2026-10-03): the integer number of shares whose
 # value (shares x limit price) is as close as possible to ENTRY_TARGET_PCT of
 # NetLiquidation; no order at all when the price itself is above
@@ -1819,43 +1844,145 @@ def _tp_portfolio_beta(held, ticks, screen_betas, net_liq):
     return num / net_liq if gross and net_liq else None
 
 
+# ---- Sharpe-improvement gate for new entries (explicit instruction, 2026-
+# 10-23) -- "the same check that we run on the recommendation card": same
+# Expected Return/Volatility/Sharpe formula as RecommendationsView.tsx's own
+# position-sizer card (sizerStats/sizerVolDollar): Sigma(forecastReturn x
+# signed $ value) / NetLiquidation for the return; a $-P&L day-to-day replay
+# of the book's OWN daily closes (not a covariance matrix) for the vol,
+# annualized x sqrt(252); Sharpe = return / vol, RF=0. Computed here against
+# the account's real current positions, not whatever the UI happens to have
+# open. forecastReturn per ticker comes from data/output/simulations.json's
+# own field (same source RecommendationsView.tsx's tickerForecast state
+# reads) -- a DIFFERENT, confidence-shrunk number from sorted_screen.csv's
+# simReturn (the Monte-Carlo mean) already used by the sim-return gate above.
+SIMULATIONS_FILE = os.path.join(OUTPUT_DIR, "simulations.json")
+TRADING_DAYS_PER_YEAR = 252
+_tp_forecast = {"mtime": None, "data": {}}
+
+
+def _tp_forecast_returns():
+    """{ticker: forecastReturn} from simulations.json, reloaded when the file
+    changes. A ticker with an error or no forecast is simply absent -- same
+    "no data, no line" convention as every other optional factor here."""
+    try:
+        mtime = os.path.getmtime(SIMULATIONS_FILE)
+    except OSError:
+        return _tp_forecast["data"]
+    if mtime != _tp_forecast["mtime"]:
+        data = {}
+        try:
+            with open(SIMULATIONS_FILE) as f:
+                for row in json.load(f):
+                    if row.get("error") or "ticker" not in row:
+                        continue
+                    fr = row.get("forecastReturn")
+                    if fr is not None:
+                        data[row["ticker"]] = fr
+        except (OSError, json.JSONDecodeError):
+            pass
+        _tp_forecast.update(mtime=mtime, data=data)
+    return _tp_forecast["data"]
+
+
+def _tp_sizer_vol_dollar(rows, daily_history):
+    """Same $ vol method as RecommendationsView.tsx's sizerVolDollar: price
+    each row's EXACT share count against its own daily closes (IB's 3-month
+    bars), then take the (ddof=1) stdev of the day-to-day $ change of the
+    summed book, restricted to dates every priced row has in common. A
+    ticker with fewer than 6 daily bars is left out of the replay entirely --
+    not treated as flat. None when fewer than 2 rows end up priced, or fewer
+    than 6 common dates survive the intersection."""
+    priced = []
+    for ticker, shares in rows:
+        if not shares:
+            continue
+        by_date = {}
+        for bar in daily_history.get(ticker) or []:
+            d = (bar.get("date") or "")[:10]
+            c = _safe_float(bar.get("close"))
+            if d and c:
+                by_date[d] = c
+        if len(by_date) >= 6:
+            priced.append((shares, by_date))
+    if not priced:
+        return None
+    common = set(priced[0][1])
+    for _, by_date in priced[1:]:
+        common &= set(by_date)
+    dates = sorted(common)
+    if len(dates) < 6:
+        return None
+    values = [sum(shares * by_date[d] for shares, by_date in priced) for d in dates]
+    diffs = [values[i] - values[i - 1] for i in range(1, len(values))]
+    if len(diffs) < 5:
+        return None
+    mean = sum(diffs) / len(diffs)
+    variance = sum((d - mean) ** 2 for d in diffs) / (len(diffs) - 1)
+    return math.sqrt(variance)
+
+
+def _tp_sizer_sharpe(rows, forecast, prices, daily_history, net_liq):
+    """{expectedReturn, annualizedVolPct, sharpe} for a hypothetical book of
+    (ticker, shares) pairs -- RecommendationsView.tsx's sizerStats, ported.
+    sharpe is None when there isn't enough data (no NetLiquidation, no
+    priced/forecast rows, or too little daily history to size a vol)."""
+    weighted_return = 0.0
+    for ticker, shares in rows:
+        if not shares:
+            continue
+        price = prices.get(ticker)
+        fr = forecast.get(ticker)
+        if not price or fr is None:
+            continue
+        weighted_return += fr * shares * price
+    expected_return = weighted_return / net_liq if net_liq else None
+    vol_dollar = _tp_sizer_vol_dollar(rows, daily_history)
+    annualized_vol_pct = (vol_dollar / net_liq) * math.sqrt(TRADING_DAYS_PER_YEAR) if vol_dollar is not None and net_liq else None
+    sharpe = expected_return / annualized_vol_pct if expected_return is not None and annualized_vol_pct else None
+    return {"expectedReturn": expected_return, "annualizedVolPct": annualized_vol_pct, "sharpe": sharpe}
+
+
 def _tp_entry_log(entry):
+    """Appends the attempt to ENTRY_LOG_FILE (this scan's own audit trail,
+    independent of TAKE_PROFIT_LOG_FILE's dedup) and feeds the same visible
+    order event _tp_log gives take-profit/closing trades (kind 'order',
+    'ENTRY: Placed'/'Would place (dry run)'/'FAILED to place ...')."""
     line = json.dumps(entry)
-    print(f"take-profit entry signal (NOT SENT): {line}")
     try:
         with open(ENTRY_LOG_FILE, "a") as f:
             f.write(line + "\n")
     except OSError:
         pass
-    note = " (beta-blocked)" if entry.get("betaBlocked") else ""
-    if entry.get("industryPair"):
-        note += f" (pairs {entry['industryPair']})"
-    _tp_event("entry", f"{entry['action']} {entry['quantity']} {entry['ticker']} LMT {entry['limit']}{note}", order=entry)
+    _tp_log(entry)
 
 
 _tp_entry_noted = {"date": None, "seen": {}}
+ENTRY_NOTE_RELOG_SECONDS = TAKE_PROFIT_CHECK_SECONDS  # re-show an unchanged candidate every scan (explicit instruction, 2026-10-23)
 
 
-def _tp_entry_note(today, ticker, message):
-    """Logs a considered-but-skipped entry candidate, only when its message changes
-    (rounded σ figures change slowly, so this stays a handful of lines per name)."""
+def _tp_entry_note(now, today, ticker, message):
+    """Logs a considered-but-skipped entry candidate: on message change (rounded σ
+    figures change slowly, so this stays a handful of lines per name), or at least
+    once every ENTRY_NOTE_RELOG_SECONDS even when unchanged, so the feed keeps
+    showing the candidate is still being reconsidered rather than going silent."""
     if _tp_entry_noted["date"] != today:
         _tp_entry_noted.update(date=today, seen={})
     key = re.sub(r"[-+]?\d+\.\d+", "#", message)  # ignore the numbers when deduplicating
-    if _tp_entry_noted["seen"].get(ticker) == key:
+    seen = _tp_entry_noted["seen"].get(ticker)
+    if seen is not None and seen["key"] == key and (now - seen["time"]).total_seconds() < ENTRY_NOTE_RELOG_SECONDS:
         return
-    _tp_entry_noted["seen"][ticker] = key
+    _tp_entry_noted["seen"][ticker] = {"key": key, "time": now}
     print(f"take-profit entry considered: {message}")
     _tp_event("consider", message)
 
 
-def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozenset()):
-    if ENTRY_SENDS_ORDERS:  # fail-closed: flipping this to True disables the scan; it never sends
-        return
+async def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozenset()):
+    entered = 0
     held = {t: sh for t, sh in held.items() if t not in cash}  # cash equivalents aren't directional exposure
     rows = _tp_screen_rows()
     if not rows:
-        return
+        return entered
     with lock:
         ticks = {t: dict(last_price_by_ticker.get(t) or {}) for t in set(rows) | set(held)}
         net_liq = _safe_float(account_status.get("NetLiquidation"))
@@ -1867,7 +1994,7 @@ def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozenset()):
             if r.get("ticker") in held:
                 screen_betas[r["ticker"]] = _to_float(r.get("beta"))
                 held_industry[r["ticker"]] = r.get("sector") or ""
-        # The "5% portfolio" entry universe (see the block comment above):
+        # The "2.5% portfolio" entry universe (see the block comment above):
         # sorted_screen.csv is already written in ascending-score file order
         # (main.py's write_sorted_screen_csv), so a row's own index among the
         # scored rows IS its percentile -- same approach as
@@ -1879,7 +2006,7 @@ def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozenset()):
     except OSError:
         pass
     if not net_liq or net_liq <= 0:
-        return  # can't size an order without NetLiquidation
+        return entered  # can't size an order without NetLiquidation
     beta = _tp_portfolio_beta(held, ticks, screen_betas, net_liq)
     buy_ok = beta is None or beta < ENTRY_BETA_BAND
     sell_ok = beta is None or beta > -ENTRY_BETA_BAND
@@ -1908,6 +2035,17 @@ def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozenset()):
         for th in ticker_themes.get(t, []):
             theme_net[th] = theme_net.get(th, 0.0) + w
         style_tilt += w * style_sign(ticker_styles.get(t))
+    # Sharpe-improvement gate precompute (explicit instruction, 2026-10-23):
+    # the CURRENT book's own Expected Return/Vol/Sharpe, computed once here
+    # rather than per candidate -- every candidate this scan considers gets
+    # compared against this same baseline. held_prices mirrors
+    # _tp_portfolio_beta's own live-tick-else-avgCost price fallback.
+    daily_history = _tp_read_json(DAILY_HISTORY_FILE)
+    forecast = _tp_forecast_returns()
+    held_prices = {t: _safe_float((ticks.get(t) or {}).get("last")) or _safe_float(positions_by_ticker.get(t, {}).get("avgCost"))
+                   for t in held}
+    current_rows = list(held.items())
+    current_sharpe = _tp_sizer_sharpe(current_rows, forecast, held_prices, daily_history, net_liq)["sharpe"]
     state = _tp_read_json(ENTRY_STATE_FILE)
     done = state.get(today, {})
     for ticker, row in sorted(rows.items()):
@@ -1920,15 +2058,17 @@ def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozenset()):
             continue  # (busy = IB already has an order for the symbol)
         is_long = row["rating"] == "Strong Buy"
         pct = pct_by_ticker.get(ticker)
-        if pct is None or (is_long and pct >= RESTRICTED_PCT_4) or (not is_long and pct < 1 - RESTRICTED_PCT_4):
-            continue  # outside the top/bottom 5% of the scored universe -- not a candidate at all
+        if pct is None or (is_long and pct >= RESTRICTED_PCT_2) or (not is_long and pct < 1 - RESTRICTED_PCT_2):
+            continue  # outside the top/bottom 2.5% of the scored universe -- not a candidate at all
         prev_close, sd = bases[ticker]
         move_sd = (last / prev_close - 1) / sd
-        if is_long:
-            if not (-ENTRY_TRIGGER_SD_MAX <= move_sd <= -ENTRY_TRIGGER_SD_MIN):
-                continue  # not inside the entry trigger band
-        elif not (ENTRY_TRIGGER_SD_MIN <= move_sd <= ENTRY_TRIGGER_SD_MAX):
-            continue  # not inside the entry trigger band
+        # favour_sd > 0 means the move so far has gone the position's way (a
+        # Strong Buy trading below prevClose, a Strong Sell trading above
+        # it); only an upper cap applies (explicit instruction, 2026-10-23)
+        # -- no floor, so zero or even a slightly adverse move still qualifies.
+        favour_sd = -move_sd if is_long else move_sd
+        if favour_sd > ENTRY_TRIGGER_SD_MAX:
+            continue  # already run too far in its favour -- not a fresh setup
         # Past the trigger: from here every skip is logged (once per reason per ticker
         # per day) -- explicit instruction, so the feed shows what is being considered.
         beta_blocked = (is_long and not buy_ok) or (not is_long and not sell_ok)
@@ -1956,14 +2096,12 @@ def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozenset()):
         elif sim is not None and sgn * sim < 0:
             reason = f"simulation return {sim:+.1%} points the other way"
         # The 1-hour stability test (removed, explicit instruction 2026-10-16: no
-        # longer needed now that ENTRY_TRIGGER_SD_MIN/MAX is itself a tight band --
-        # a move that's already inside 0.2-0.8σ has little room left to be "still
-        # running," which is what the stability test was guarding against when the
-        # trigger was a wide-open >= 1.4σ threshold) still informs stepSd below,
-        # purely informational now -- it no longer blocks or delays an entry.
+        # longer needed once the trigger itself is a tight cap) still informs
+        # stepSd below, purely informational -- it no longer blocks or delays
+        # an entry.
         step_sd = round(abs(last / prev_check - 1) / sd, 2) if prev_check is not None else None
         if reason:
-            _tp_entry_note(today, ticker, f"{ticker} ({row['rating']}) {move_sd:+.2f}σ vs prev close -- {reason}")
+            _tp_entry_note(now, today, ticker, f"{ticker} ({row['rating']}) {move_sd:+.2f}σ vs prev close -- {reason}")
             continue
         side = 1 if is_long else -1
         raw_limit = prev_close * (1 - side * TAKE_PROFIT_LIMIT_SD * sd)
@@ -1984,123 +2122,62 @@ def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozenset()):
         # integer shares with shares x price closest to ENTRY_TARGET_PCT of NetLiquidation
         target = net_liq * ENTRY_TARGET_PCT
         qty = max(1, int(target / limit + 0.5))
-        entry = {"time": now.isoformat(timespec="seconds"), "ticker": ticker, "action": "BUY" if is_long else "SELL",
-                 "rating": row["rating"], "quantity": qty, "limit": limit, "limitBasis": limit_basis,
-                 "value": round(qty * limit, 2), "valuePctOfNetLiq": round(qty * limit / net_liq, 4),
+        signed_qty = qty if is_long else -qty
+        # Sharpe-improvement gate (explicit instruction, 2026-10-23, tolerance
+        # added 2026-10-23): this EXACT order size, added to the account's real
+        # current book, must leave the Sharpe ratio positive, and must not make
+        # it worse by more than ENTRY_SHARPE_DROP_TOLERANCE_PCT -- better, equal,
+        # or down by less than 1% all count as a good trade. With no current
+        # Sharpe to compare against (e.g. an empty book), "positive" is the only
+        # requirement.
+        updated_rows = current_rows + [(ticker, signed_qty)]
+        updated_prices = dict(held_prices, **{ticker: last})
+        updated_sharpe = _tp_sizer_sharpe(updated_rows, forecast, updated_prices, daily_history, net_liq)["sharpe"]
+        sharpe_floor = (current_sharpe - abs(current_sharpe) * ENTRY_SHARPE_DROP_TOLERANCE_PCT
+                        if current_sharpe is not None else None)
+        if updated_sharpe is None or updated_sharpe <= 0 or (sharpe_floor is not None and updated_sharpe < sharpe_floor):
+            cur_txt = "n/a" if current_sharpe is None else f"{current_sharpe:.2f}"
+            new_txt = "n/a" if updated_sharpe is None else f"{updated_sharpe:.2f}"
+            _tp_entry_note(now, today, ticker, f"{ticker} ({row['rating']}) {move_sd:+.2f}σ vs prev close -- "
+                                          f"Sharpe {cur_txt} -> {new_txt} doesn't improve on / isn't positive vs. the current book")
+            continue
+        trade = None
+        if AUTO_ENTRY_TRADES_ENABLED and not AUTO_ENTRY_TRADES_DRY_RUN:
+            trade = app.place_order(SimpleNamespace(symbol=ticker), "BUY" if is_long else "SELL", qty, "LMT", limit,
+                                    transmit=True, outside_rth=False)
+        entry = {"time": now.isoformat(timespec="seconds"), "tradeType": "entry", "ticker": ticker,
+                 "action": "BUY" if is_long else "SELL", "rating": row["rating"], "quantity": qty, "limit": limit,
+                 "limitBasis": limit_basis, "value": round(qty * limit, 2), "valuePctOfNetLiq": round(qty * limit / net_liq, 4),
                  "prevClose": prev_close, "sd": round(sd, 6), "last": last, "moveSd": round(move_sd, 2),
                  "stepSd": step_sd, "portfolioBeta": None if beta is None else round(beta, 3),
-                 "sector": sg, "sectorNet": round(sec_w, 4), "industry": industry, "industryNet": round(ind_w, 4), "betaBlocked": beta_blocked, "sent": False}
-        _tp_entry_log(entry)
-        done[ticker] = entry
-        _tp_write_json(ENTRY_STATE_FILE, {today: done})
-    _tp_industry_pair_scan(now, today, bases, held, ticks, busy, done, net_liq, beta, buy_ok, sell_ok,
-                           held_industry, sector_net, industry_net, theme_net, ticker_themes, rows, pct_by_ticker)
-
-
-# ---- Industry-pairing suggestions: LOG ONLY, never sent -------------------
-# Explicit instruction (2026-10-16): a held position whose industry has NO
-# held position on the OPPOSITE side at all (not a daily-move trigger -- a
-# standing, structural industry imbalance) gets the single BEST-ranked
-# (score percentile, same pct_by_ticker as the main scan) Strong Buy/Strong
-# Sell candidate in that SAME industry on the missing side suggested, to
-# pair/close the industry gap rather than chase a fresh high-conviction
-# idea. Deliberately LOOSER than the main scan (explicit instruction): no
-# 5% score cut, no trigger/stability test, none of
-# _passes_long_gates/_passes_short_gates/sim-return -- the pairing's whole
-# point is risk reduction, not conviction. Only two things can still block
-# it: the portfolio beta band (treated as an ACTUAL gate here, unlike the
-# main scan above where betaBlocked is informational only -- there is
-# nothing else directional restricting this suggestion, so beta has to
-# bind for real), and the sector/industry/theme net-limit checks (so the
-# pairing itself can't push a DIFFERENT bucket past its own cap -- the
-# targeted industry's own limit can never block the corrective direction,
-# since by construction there's no position at all yet on that side).
-# One suggestion per industry gap per scan; shares the main scan's `done`
-# dedup (one signal per ticker per day) and its sizing/limit-price
-# convention (ENTRY_TARGET_PCT/_MAX_PRICE_PCT, TAKE_PROFIT_LIMIT_SD offset
-# or bid/ask passive quote). No fallback to the second-best candidate if
-# the best one is blocked -- it's simply reconsidered (and re-logged as
-# "considered") next scan, same as every other skip reason in this file.
-def _tp_industry_pair_scan(now, today, bases, held, ticks, busy, done, net_liq, beta, buy_ok, sell_ok,
-                            held_industry, sector_net, industry_net, theme_net, ticker_themes, rows, pct_by_ticker):
-    held_sides = {}  # {industry: {"long": bool, "short": bool}} from HELD tickers only
-    for t, shares in held.items():
-        ind = held_industry.get(t)
-        if not ind:
-            continue
-        held_sides.setdefault(ind, {"long": False, "short": False})["long" if shares > 0 else "short"] = True
-    for industry, sides in sorted(held_sides.items()):
-        if sides["long"] == sides["short"]:
-            continue  # already paired (or, impossible here, neither) -- no gap
-        is_long = not sides["long"]  # missing side is the one to open
-        rating_wanted = "Strong Buy" if is_long else "Strong Sell"
-        candidates = [r for t, r in rows.items()
-                      if (r.get("sector") or "") == industry and r.get("rating") == rating_wanted
-                      and t not in held and t not in busy]
-        if not candidates:
-            continue
-
-        def _rank(r):
-            p = pct_by_ticker.get(r["ticker"])
-            return p if p is not None else (2.0 if is_long else -1.0)  # unranked sorts last either way
-
-        candidates.sort(key=_rank, reverse=not is_long)
-        ticker = candidates[0]["ticker"]
-        if ticker in done:
-            continue
-        row = candidates[0]
-        tick = ticks.get(ticker) or {}
-        last = _safe_float(tick.get("last"))
-        if not last or not str(tick.get("timestamp") or "").startswith(today) or ticker not in bases:
-            continue
-        beta_blocked = (is_long and not buy_ok) or (not is_long and not sell_ok)
-        sg = get_sector_group(industry)
-        sec_w, ind_w = sector_net.get(sg, 0.0), industry_net.get(industry, 0.0)
-        cand_themes = ticker_themes.get(ticker, [])
-        sgn = 1 if is_long else -1
-        reason = None
-        if sgn * sec_w > ENTRY_SECTOR_NET_LIMIT:
-            reason = f"sector {sg} net {sec_w:+.1%} beyond ±{ENTRY_SECTOR_NET_LIMIT:.0%}"
-        elif (is_long and ind_w > ENTRY_INDUSTRY_NET_LIMIT_LONG) or (not is_long and ind_w < -ENTRY_INDUSTRY_NET_LIMIT_SHORT):
-            ind_limit = ENTRY_INDUSTRY_NET_LIMIT_LONG if is_long else ENTRY_INDUSTRY_NET_LIMIT_SHORT
-            reason = f"industry {industry} net {ind_w:+.1%} beyond {'+' if is_long else '-'}{ind_limit:.0%}"
-        elif any(sgn * theme_net.get(th, 0.0) > ENTRY_THEME_NET_LIMIT for th in cand_themes):
-            th = next(th for th in cand_themes if sgn * theme_net.get(th, 0.0) > ENTRY_THEME_NET_LIMIT)
-            reason = f"theme {th} net {theme_net[th]:+.1%} beyond ±{ENTRY_THEME_NET_LIMIT:.0%}"
-        elif beta_blocked:
-            reason = f"portfolio beta {beta:+.2f} blocks a new {'long' if is_long else 'short'}"
-        if reason:
-            _tp_entry_note(today, ticker, f"{ticker} ({row['rating']}) pairs {industry} -- {reason}")
-            continue
-        prev_close, sd = bases[ticker]
-        side = 1 if is_long else -1
-        raw_limit = prev_close * (1 - side * TAKE_PROFIT_LIMIT_SD * sd)
-        limit_basis = f"{TAKE_PROFIT_LIMIT_SD}sd"
-        if side * (last - raw_limit) <= 0:
-            quote = _safe_float(tick.get("bid" if is_long else "ask"))
-            raw_limit = quote if quote and quote > 0 else last
-            limit_basis = "bid" if is_long else "ask"
-        limit = round(raw_limit, 2) if raw_limit >= 1 else round(raw_limit, 4)
-        if limit <= 0:
-            continue
-        if limit > net_liq * ENTRY_MAX_PRICE_PCT:
-            done[ticker] = {"time": now.isoformat(timespec="seconds"), "skipped": "price above max"}
-            _tp_write_json(ENTRY_STATE_FILE, {today: done})
-            _tp_event("entry_skip", f"{ticker}: price {limit} is above {ENTRY_MAX_PRICE_PCT:.0%} of net liquidation "
-                                    f"({net_liq * ENTRY_MAX_PRICE_PCT:,.0f}) -- no order")
-            continue
-        target = net_liq * ENTRY_TARGET_PCT
-        qty = max(1, int(target / limit + 0.5))
-        entry = {"time": now.isoformat(timespec="seconds"), "ticker": ticker, "action": "BUY" if is_long else "SELL",
-                 "rating": row["rating"], "quantity": qty, "limit": limit, "limitBasis": limit_basis,
-                 "value": round(qty * limit, 2), "valuePctOfNetLiq": round(qty * limit / net_liq, 4),
-                 "prevClose": prev_close, "sd": round(sd, 6), "last": last, "moveSd": None, "stepSd": None,
-                 "portfolioBeta": None if beta is None else round(beta, 3),
                  "sector": sg, "sectorNet": round(sec_w, 4), "industry": industry, "industryNet": round(ind_w, 4),
-                 "betaBlocked": beta_blocked, "industryPair": industry, "sent": False}
+                 "betaBlocked": beta_blocked, "currentSharpe": None if current_sharpe is None else round(current_sharpe, 3),
+                 "updatedSharpe": round(updated_sharpe, 3),
+                 "sharpeGain": round(updated_sharpe - current_sharpe, 3) if current_sharpe is not None else None,
+                 "dryRun": AUTO_ENTRY_TRADES_DRY_RUN or not AUTO_ENTRY_TRADES_ENABLED, "placed": trade is not None,
+                 "orderId": getattr(getattr(trade, "order", None), "orderId", None)}
         _tp_entry_log(entry)
         done[ticker] = entry
+        busy.add(ticker)
+        entered += 1
         _tp_write_json(ENTRY_STATE_FILE, {today: done})
+        if trade is not None:
+            _tp_watch(trade)
+            await refresh_open_orders()
+    return entered
+
+
+# IB's own order-status stream has been observed to report a spurious
+# Cancelled (or Inactive) a moment before the real Submitted/Filled status
+# for the SAME order catches up -- same orderId, same second (seen for NVT,
+# CPNG, AX in take_profit_activity.log: "...: ApiPending" / "...: Cancelled"
+# / "...: Submitted" back to back). Nothing in this codebase ever calls
+# cancelOrder, so that Cancelled is noise from IB's own status churn, not a
+# real cancellation -- but logged as-is it reads as "the robot's order got
+# cancelled." _tp_watch below holds a Cancelled/ApiCancelled/Inactive status
+# for this long before logging it; if a further status arrives for the same
+# order first, the held one is dropped as transient and never logged at all.
+_CANCEL_DEBOUNCE_SECONDS = 1.5
 
 
 def _tp_watch(trade):
@@ -2113,6 +2190,11 @@ def _tp_watch(trade):
     sym = trade.contract.symbol
     o = trade.order
     desc = f"{o.action} {int(o.totalQuantity)} {sym}"
+    pending_cancel = {"handle": None}
+
+    def emit(status, msg):
+        pending_cancel["handle"] = None
+        _tp_event("fill" if status == "Filled" else "ib", msg, ticker=sym, status=status)
 
     def on_status(t):
         try:
@@ -2122,7 +2204,21 @@ def _tp_watch(trade):
                 msg += f" ({int(st.filled)} @ avg {st.avgFillPrice})"
             elif st.filled:
                 msg += f" ({int(st.filled)} filled, {int(st.remaining)} remaining)"
-            _tp_event("fill" if st.status == "Filled" else "ib", msg, ticker=sym, status=st.status)
+            elif st.status in ("Cancelled", "ApiCancelled", "Inactive") and t.log:
+                # IB's own rejection reason (e.g. "Order TIF was set to DAY
+                # based on order preset.") -- otherwise the feed just says
+                # "Cancelled" with no indication of WHY.
+                reason = t.log[-1].message
+                if reason:
+                    msg += f" -- {reason}"
+            if pending_cancel["handle"] is not None:
+                pending_cancel["handle"].cancel()
+                pending_cancel["handle"] = None
+            if st.status in ("Cancelled", "ApiCancelled", "Inactive"):
+                loop = asyncio.get_event_loop()
+                pending_cancel["handle"] = loop.call_later(_CANCEL_DEBOUNCE_SECONDS, emit, st.status, msg)
+                return
+            emit(st.status, msg)
         except Exception as exc:
             print(f"take-profit: status callback failed: {exc!r}")
 
@@ -2328,9 +2424,10 @@ async def _tp_check(cash):
         except Exception as exc:  # never disturb the rest of the loop
             print(f"take-profit: closing-trade pass failed: {exc!r}")
             _tp_event("error", f"Closing-trade pass failed: {exc!r}")
-    try:
-        _tp_entry_scan(now, today, bases, held, cash, busy)
-    except Exception as exc:  # log-only feature: never disturb the take-profit loop
+    try:  # scan always runs (candidates are logged as "considered" either way) --
+          # AUTO_ENTRY_TRADES/_DRY_RUN only gate whether a clearing candidate is sent
+        entered_now += await _tp_entry_scan(now, today, bases, held, cash, busy)
+    except Exception as exc:  # never disturb the rest of the loop
         print(f"take-profit: entry scan failed: {exc!r}")
         _tp_event("error", f"Entry scan failed: {exc!r}")
     _tp_save_price_samples()
@@ -3955,18 +4052,21 @@ def _rec_low_vol_blocks(row):
     return vol is not None and vol < _REC_VOL_GATE_MIN_ANNUALIZED
 
 
-# Must match RecommendationsView.tsx's dailyMoveBlocks / modules/backtest.py's
-# _daily_move_blocks: no new long above +1 sd daily move, no new short below
-# -1 sd (sd = prior ~3 months of daily returns, derive.reconcile_daily_move).
+# Must match RecommendationsView.tsx's dailyMoveBlocks / modules/portfolio_
+# optimizer.py: no new long above +1 sd daily move, no new short below -1 sd
+# (sd = prior ~3 months of daily returns, derive.reconcile_daily_move).
 # File-based (last completed day) -- the page itself recomputes it live.
+# Live-only -- NOT applied in modules/backtest.py (removed there, user
+# request 2026-10-21: it's a fresh-entry gate, backtesting it against
+# already-dated history doesn't match what the live page actually gates).
 _REC_DAILY_MOVE_GATE_SD = 1.0
 
 
 # Trend entry filter -- must match RecommendationsView.tsx's trendBlocks /
-# modules/backtest.py's _trend_blocks: no new long at trend < 25, no new
-# short at trend > 75 (derive.reconcile_trend; filter only, not scored).
-_REC_TREND_NO_BUY = 25
-_REC_TREND_NO_SELL = 75
+# modules/backtest.py's _trend_blocks: no new long at trend < 20, no new
+# short at trend > 80 (derive.reconcile_trend; filter only, not scored).
+_REC_TREND_NO_BUY = 20
+_REC_TREND_NO_SELL = 80
 
 
 def _rec_trend_blocks(row, side):
@@ -4018,7 +4118,7 @@ def _passes_long_gates(row):
 
 def _passes_short_gates(row):
     """Mirrors RecommendationsView.tsx's Short pool gates -- daily move,
-    earnings, lowVolBlocksEntry, and the page's shortGrowthBlocksEntry: BOTH
+    trend, earnings, lowVolBlocksEntry, and the page's shortGrowthBlocksEntry: BOTH
     trailing and expected revenue growth above 10% blocks the short here
     too (only ONE above 10% still shows on the page as a warning; the
     backtest and modules/portfolio_optimizer.py use the same both-above rule). meanReversionOkForShort, the old crowded-short INFORMATIONAL
@@ -5012,17 +5112,38 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    @staticmethod
+    def _read_backtest_factor_ic():
+        """BACKTEST_FILE's own "factorIC" (modules.backtest.factor_rank_ic),
+        or {} if the backtest hasn't been run yet / the file is missing --
+        same best-effort convention as every other file-backed endpoint
+        here, never a 500 just because `python main.py backtest` hasn't
+        been run since this feature was added."""
+        try:
+            with open(BACKTEST_FILE) as f:
+                return json.load(f).get("factorIC") or {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
     def _handle_scoring_formula(self):
         """GET /api/scoring-formula -> {"factors": [{"key", "label",
         "standardWeight", "financialsWeight", "utilitiesWeight",
-        "realEstateWeight", "growthWeight"}, ...]} -- one row per
-        scoring.FACTOR_WEIGHTS entry, in that dict's insertion order (the
-        Scoring tab renders it as-is, no client-side sort). Reads
-        straight from scoring.FACTOR_WEIGHTS -- the exact dict score_rows
-        itself sums over -- rather than hand-copying the numbers into
-        this file or the frontend, so the formula columns the Scoring tab
-        shows can never drift from what actually gets computed into
-        sorted_screen.csv's score column."""
+        "realEstateWeight", "growthWeight", "ic", "icObservations"}, ...]}
+        -- one row per scoring.FACTOR_WEIGHTS entry, in that dict's
+        insertion order (the Scoring tab renders it as-is, no client-side
+        sort). Weight columns read straight from scoring.FACTOR_WEIGHTS --
+        the exact dict score_rows itself sums over -- rather than hand-
+        copying the numbers into this file or the frontend, so the
+        formula columns the Scoring tab shows can never drift from what
+        actually gets computed into sorted_screen.csv's score column.
+        ic/icObservations come from BACKTEST_FILE's own "factorIC" (see
+        modules.backtest.factor_rank_ic) -- the Spearman rank IC between
+        that factor's rank and the ticker's ACTUAL forward return, pooled
+        across every archived weekly backtest snapshot; None (rendered as
+        "--" by the frontend) when the backtest hasn't accumulated enough
+        observations yet, e.g. a factor added after every snapshot on
+        disk was already archived."""
+        factor_ic = self._read_backtest_factor_ic()
         factors = [
             {
                 "key": key,
@@ -5032,6 +5153,8 @@ class Handler(BaseHTTPRequestHandler):
                 "utilitiesWeight": utilities,
                 "realEstateWeight": real_estate,
                 "growthWeight": growth,
+                "ic": (factor_ic.get(key) or {}).get("ic"),
+                "icObservations": (factor_ic.get(key) or {}).get("n"),
             }
             for key, (label, standard, financials, utilities, real_estate, growth) in FACTOR_WEIGHTS.items()
         ]

@@ -35,8 +35,8 @@ interface TakeProfitLogData {
 }
 
 const POLL_MS = 30000
-// Only the 3 newest events (explicit instruction): a new event pushes the oldest one out.
-const SHOWN = 3
+// Only the 7 newest events (explicit instruction, was 3): a new event pushes the oldest one out.
+const SHOWN = 7
 
 // "2026-10-02T16:10:00+02:00" -> "02 Oct 16:10:00" (the server already stamps
 // events in Europe/Rome, the time zone the trading window is defined in).
