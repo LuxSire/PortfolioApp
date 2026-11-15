@@ -686,6 +686,11 @@ SCREEN_ONLY_FIELDNAMES = [
     # every row dict at write time but never in this list either. Only
     # helps GOING FORWARD, same caveat as simReturn above.
     "probAboveCurrentPrice",
+    # Same gap again: simReturnVol (see the _mc_data merge above) feeds
+    # scoring.sim_sharpe_ratio_rank but was never in this list either.
+    # Only helps GOING FORWARD, same caveat as simReturn/
+    # probAboveCurrentPrice above.
+    "simReturnVol",
     # sentiment/institutional/fair_value/guidance factors' own blended
     # scores (see _with_short_interest's own comment on these four) --
     # same "only helps going forward" caveat.
@@ -2018,6 +2023,7 @@ def write_sorted_screen_csv(data):
                         "forecastReturn": _fret,
                         "simReturn": _sret,
                         "simSharpe": entry.get("simSharpe"),
+                        "simReturnVol": (entry.get("inputs") or {}).get("simReturnVol"),
                         "probAboveCurrentPrice": _dist.get("probAboveCurrentPrice"),
                     }
     except (FileNotFoundError, json.JSONDecodeError):

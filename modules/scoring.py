@@ -1263,6 +1263,41 @@ def forecast_return_rank(rows):
     return rank_ascending(rows, neg_perf("simReturn"))
 
 
+def sim_sharpe_ratio_rank(rows):
+    """Ranks on simReturn / simReturnVol -- the PLAIN risk-adjusted-return
+    ratio, deliberately NOT modules.simulations' own simSharpe field
+    (the Modified/Israelsen Sharpe: divides by vol when excess_return>=0,
+    MULTIPLIES by vol when excess_return<0). That asymmetric treatment
+    fixes a real problem for ranking LONG candidates against each other
+    (two bad longs with the same negative return: the lower-vol one should
+    rank better, and multiplying achieves that) -- but it isn't
+    odd-symmetric in simReturn (simSharpe(-x) != -simSharpe(x)), so
+    reading the SAME ranked list from its other end (as this factor's
+    score does for short candidates, by construction of the shared
+    "lower composite score is better" ranking) silently inverts which
+    side of a vol tradeoff looks attractive. Confirmed live: a stock at
+    simReturn=-5%/vol=10% and another at simReturn=-5%/vol=20% get
+    simSharpe -0.005 and -0.010 respectively -- reading bottom-up (as a
+    short signal) picks the HIGHER-vol one as the "better short," exactly
+    backwards, since a short wants the lower-vol version of the same
+    expected move, same as a long does. The plain ratio IS odd-symmetric
+    (x/v = -(-x/v)), so the top and bottom of ITS ranking are exact
+    mirror images -- mathematically identical to sign-flipping simReturn
+    and recomputing from scratch (the same convention
+    modules.portfolio_optimizer._leg_stats already uses for the realized
+    short leg's own Sharpe), with no separate short-side formula needed.
+    Missing/non-positive simReturnVol (no simulation entry, or a
+    degenerate zero-vol read) ranks worst, same treatment as every other
+    factor's missing data."""
+    def key(d):
+        sim_return = to_float(d.get("simReturn"))
+        sim_return_vol = to_float(d.get("simReturnVol"))
+        if sim_return is None or sim_return_vol is None or sim_return_vol <= 0:
+            return None
+        return -(sim_return / sim_return_vol)
+    return rank_ascending(rows, key)
+
+
 def sim_prob_above_rank(rows):
     """Ranks on probAboveCurrentPrice, the share of Monte Carlo paths in
     simPriceDistribution that end above today's price. A separate
@@ -2126,7 +2161,16 @@ FACTOR_WEIGHTS = {
     # still computed and shown for this factor despite the 0% weight (see
     # factor_rank_ic/the Scoring tab's IC column -- neither filters by
     # weight), so a sign flip can still be caught here later.
-    "forecast_return": ("Simulations (sim return)", 0.19, 0.19, 0.19, 0.19, 0.19),
+    # Trimmed 1pp everywhere (explicit instruction, 2026-11-15) to fund
+    # sim_sharpe_ratio's new 1% weight below -- both read the SAME
+    # modules.simulations Monte Carlo output, just risk-adjusted vs. not.
+    "forecast_return": ("Simulations (sim return)", 0.18, 0.18, 0.18, 0.18, 0.18),
+    # PLAIN simReturn/simReturnVol (NOT simSharpe's own Modified/Israelsen
+    # version) -- see sim_sharpe_ratio_rank's own docstring for why the
+    # plain ratio, not the Modified one, is the correct choice for a
+    # factor read from both ends of one ranked list (longs from the top,
+    # shorts from the bottom).
+    "sim_sharpe_ratio": ("Simulations (risk-adjusted)", 0.01, 0.01, 0.01, 0.01, 0.01),
     "sim_prob_above": ("Simulations (% paths above price)", 0.00, 0.00, 0.00, 0.00, 0.00),
     # Trimmed in Standard only (3%->2%) to help fund earnings_surprise/
     # earnings_pead, alongside short_interest -- explicit instruction to
@@ -2322,6 +2366,7 @@ def compute_factor_ranks(
         "eps_trend": eps_trend_rank(rows),
         "analyst": analyst_conviction_rank(rows, consensus_scores),
         "forecast_return": forecast_return_rank(rows),
+        "sim_sharpe_ratio": sim_sharpe_ratio_rank(rows),
         "sim_prob_above": sim_prob_above_rank(rows),
         "pe_vs_trailing": pe_vs_trailing_rank(rows),
         "peg": peg_rank(rows),
