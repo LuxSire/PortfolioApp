@@ -96,7 +96,16 @@ import statistics
 from datetime import date, datetime, timedelta, timezone
 
 from modules import derive
-from modules.scoring import FACTOR_WEIGHTS, compute_factor_ranks, rating_for_percentile, score_rows
+from modules.scoring import (
+    FACTOR_WEIGHTS,
+    compute_factor_ranks,
+    is_financials_sector,
+    is_growth_cohort,
+    is_real_estate_sector,
+    is_utilities_sector,
+    rating_for_percentile,
+    score_rows,
+)
 
 GROUPS = [
     "long_strong_buy",
@@ -217,16 +226,30 @@ def _low_vol_blocks(row):
 # reconcile_daily_move, recomputed as of each week's own date in
 # _recompute_momentum_asof) for display/the entry-rule overlay's own live
 # move test, it just no longer blocks a long/short gate here.
-# Trend entry filter -- mirrors RecommendationsView.tsx's trendBlocks: no new
-# long at trend < derive.TREND_NO_BUY ("don't buy weak stocks"), no new
-# short at trend > derive.TREND_NO_SELL ("don't sell strong stocks"). Not a
-# scored factor. Recomputed as of each week in _recompute_momentum_asof.
-# Missing never blocks.
+# Trend entry filter REMOVED as a gate, explicit instruction 2026-11-13 --
+# the pooled 12-week blockedBreakdown showed this gate's blocked population
+# returning as well or better than what was actually traded instead (long:
+# blocked +0.27% vs long_buy taken -0.06%; short: blocked +0.98% vs
+# short_sell/short_strong_sell taken +0.60%/+0.71%) -- same shape of finding
+# that already got EPS-trend and sim_return removed from the short gate.
+# Same removal in RecommendationsView.tsx/ib_server.py/portfolio_optimizer.py.
+# Kept as a function (always False) so _long_gate_reasons/_short_gate_reasons
+# below stay unchanged, same pattern as this module's other retired gates.
 def _trend_blocks(row, side):
-    t = _f(row.get("trend"))
-    if t is None:
-        return False
-    return t < derive.TREND_NO_BUY if side == "long" else t > derive.TREND_NO_SELL
+    return False
+
+
+# Absolute short-side run-up guard -- REMOVED, explicit instruction
+# 2026-11-14: was added 2026-10-29 after SGRY/VSAT both ran up hard in
+# absolute terms while `trend`'s own cross-sectional percentile stayed
+# mid-pack, but backtesting since then showed n=36 blocked and no real
+# edge over actually shorting instead. Same removal in
+# RecommendationsView.tsx's shortRunUpBlocksEntry, ib_server.py's
+# _rec_short_run_up_blocks, and modules/portfolio_optimizer.py's own copy.
+# Kept as a function (always False) so _short_gate_reasons below stays
+# unchanged, same pattern as this module's other retired gates.
+def _short_run_up_blocks(row):
+    return False
 
 
 _HISTORY_RE = re.compile(r"sorted_screen[ _](\d{4})(\d{2})(\d{2})\.csv$")
@@ -278,17 +301,10 @@ def _long_gate_reasons(row, entry_cutoff, exit_cutoff):
     for why: it was never a live gate, so it didn't belong in a backtest
     of the live app's own behavior).
 
-    sim_return: mirrors RecommendationsView.tsx's simReturnOkForLong --
-    blocked when the Monte Carlo simulation says the price should FALL
-    (simReturn < 0). Only checkable going forward: simReturn was never
-    archived into sorted_screen <date>.csv until main.py started writing
-    it (see SCREEN_ONLY_FIELDNAMES's own comment), so this fails open
-    (not blocked) for every already-archived week that predates that
-    column, same as every other missing-data case here."""
+    sim_return gate removed from this backtest, explicit instruction
+    2026-11-11 (same removal as the short side's own, 2026-11-04/09 --
+    see _short_gate_reasons' own comment)."""
     reasons = []
-    sim_return = _f(row.get("simReturn"))
-    if sim_return is not None and sim_return < 0:
-        reasons.append("sim_return")
     if _trend_blocks(row, "long"):
         reasons.append("trend")
     if _earnings_blocks(row, entry_cutoff, exit_cutoff):
@@ -316,14 +332,20 @@ def _short_gate_reasons(row, entry_cutoff, exit_cutoff):
     (simReturn > 0). Same forward-only caveat as _long_gate_reasons' own
     sim_return paragraph -- fails open for any week archived before
     simReturn started being written to sorted_screen <date>.csv."""
+    # sim_return/growth gates removed from this backtest experimentally,
+    # 2026-11-04 (explicit instruction) -- both showed a positive forward
+    # return on the blocked population (sim_return: wrong-direction MC
+    # draw; growth: >10% rev growth), i.e. they were costing return rather
+    # than protecting it. sim_return's removal was then carried over to the
+    # live gates too (RecommendationsView.tsx's eligibleToSell,
+    # modules/portfolio_optimizer.py's short pre-filter), explicit
+    # instruction 2026-11-09 -- "it should not be there." growth stays live
+    # (not removed there).
     reasons = []
-    sim_return = _f(row.get("simReturn"))
-    if sim_return is not None and sim_return > 0:
-        reasons.append("sim_return")
     if _trend_blocks(row, "short"):
         reasons.append("trend")
-    if _growth_blocks_short(row):
-        reasons.append("growth")
+    if _short_run_up_blocks(row):
+        reasons.append("run_up")
     if _earnings_blocks(row, entry_cutoff, exit_cutoff):
         reasons.append("earnings")
     if _low_vol_blocks(row):
@@ -447,7 +469,7 @@ def _group_stats(members):
     }
 
 
-_GATE_REASONS = ("sim_return", "trend", "growth", "earnings", "low_vol", "sector_limit", "theme_limit", "style_limit")
+_GATE_REASONS = ("trend", "run_up", "growth", "earnings", "low_vol")
 
 # Two stricter, nested cuts of Strong Buy/Strong Sell (2.5% ⊂ 5% ⊂ the
 # rating's own 10% -- scoring.RATING_THRESHOLDS) -- reported as extra
@@ -461,95 +483,6 @@ _GATE_REASONS = ("sim_return", "trend", "growth", "earnings", "low_vol", "sector
 # frontend's own GroupKey/RestrictedGroupKey types too.
 RESTRICTED_PCT_4 = 0.05
 RESTRICTED_PCT_2 = 0.025
-
-
-# Net sector / industry limits on the weekly portfolio itself -- same limits as the
-# live optimizer (portfolio_optimizer.py step 4b) and the robot's entries: each leg
-# is 100% equal-weight (1/n), and the NET weight (longs minus shorts) of one industry
-# may not exceed +/-NET_LIMIT_SECTOR (5%) in NET weight on the side that is over.
-# Industry is ASYMMETRIC (explicit instruction, 2026-10-15): +/-NET_LIMIT_INDUSTRY (5%)
-# on the long side, +/-NET_LIMIT_INDUSTRY_SHORT (3%, tighter) on the short side -- a
-# cluster of correlated shorts in one industry (the nuclear/uranium cluster --
-# VST/CEG/CCJ/LEU -- is what prompted this) is capped more strictly than the same
-# concentration on the long side. While a limit is breached, the WEAKEST-ranked member
-# of the over-weight leg inside the worst bucket is moved to long_blocked/short_blocked
-# with reason "sector_limit" (weights re-derived after each removal, since a leg
-# shrinking raises every remaining weight). Run on both the actual and the
-# current-model records; the entry overlay never re-admits such a name.
-NET_LIMIT_INDUSTRY = 0.05
-NET_LIMIT_INDUSTRY_SHORT = 0.03
-NET_LIMIT_SECTOR = 0.05
-# Theme limit (explicit instruction): the same rule per theme of data/ticker_themes.json,
-# net +/-NET_LIMIT_THEME. A ticker with several themes counts fully in each; an untagged
-# ticker counts in none. Today's tags are used for every archived week (themes describe
-# the business, so they don't drift week to week). Names dropped here get reason
-# "theme_limit".
-NET_LIMIT_THEME = 0.05
-_TICKER_THEMES_FILE = os.path.join("data", "ticker_themes.json")
-
-
-def _load_ticker_themes():
-    try:
-        with open(_TICKER_THEMES_FILE) as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def _apply_net_limits(records, themes=None):
-    from modules.sector_groups import get_sector_group
-    from modules.styles import STYLE_TILT_LIMIT, leg_tilt, load_ticker_styles
-
-    themes = _load_ticker_themes() if themes is None else themes
-    styles = load_ticker_styles()
-    # "ind" is a (long_limit, short_limit) pair -- asymmetric; "sec"/"theme" stay symmetric floats.
-    limits = {"ind": (NET_LIMIT_INDUSTRY, NET_LIMIT_INDUSTRY_SHORT), "sec": NET_LIMIT_SECTOR, "theme": NET_LIMIT_THEME}
-
-    def limit_for(kind, v):
-        lim = limits[kind]
-        return lim[0] if (isinstance(lim, tuple) and v >= 0) else lim[1] if isinstance(lim, tuple) else lim
-
-    def buckets(r):
-        ind = r.get("sector") or ""
-        return [("ind", ind), ("sec", get_sector_group(ind))] + [("theme", t) for t in themes.get(r["ticker"], [])]
-
-    for _ in range(len(records) + 1):
-        longs = [r for r in records if r["group"] == "long_strong_buy"]
-        shorts = [r for r in records if r["group"] == "short_strong_sell"]
-        if not longs and not shorts:
-            return
-        net = {}
-        for leg, sgn in ((longs, 1.0), (shorts, -1.0)):
-            for r in leg:
-                for b in buckets(r):
-                    net[b] = net.get(b, 0.0) + sgn / len(leg)
-        worst = None  # (excess, leg, bucket)
-        for b, v in net.items():
-            excess = abs(v) - limit_for(b[0], v) - 1e-9
-            if excess > 0 and (worst is None or excess > worst[0]):
-                worst = (excess, longs if v > 0 else shorts, b)
-        # Defensive vs Growth tilt (modules/styles.py): net growth - net defensive.
-        t = leg_tilt([r["ticker"] for r in longs], [r["ticker"] for r in shorts], styles)
-        excess = abs(t) - STYLE_TILT_LIMIT - 1e-9
-        if excess > 0 and (worst is None or excess > worst[0]):
-            push_long, push_short = ("growth", "defensive") if t > 0 else ("defensive", "growth")
-            lg = [r for r in longs if styles.get(r["ticker"]) == push_long]
-            sh = [r for r in shorts if styles.get(r["ticker"]) == push_short]
-            # drop from whichever leg contributes more to the tilt
-            if lg and (not sh or len(lg) / len(longs) >= len(sh) / len(shorts)):
-                worst = (excess, longs, ("style", push_long), lg)
-            elif sh:
-                worst = (excess, shorts, ("style", push_short), sh)
-        if worst is None:
-            return
-        leg, bucket = worst[1], worst[2]
-        members = worst[3] if bucket[0] == "style" else [r for r in leg if bucket in buckets(r)]
-        # weakest = furthest from the strong end of the ranking (long: highest pct, short: lowest pct)
-        is_long = leg is longs
-        victim = max(members, key=lambda r: (r["pct"] if r.get("pct") is not None else 1.0)) if is_long else \
-            min(members, key=lambda r: (r["pct"] if r.get("pct") is not None else 0.0))
-        victim["group"] = "long_blocked" if is_long else "short_blocked"
-        victim["blockedBy"] = [{"theme": "theme_limit", "style": "style_limit"}.get(bucket[0], "sector_limit")]
 
 
 def _percentile_ranks(pairs):
@@ -611,14 +544,23 @@ def _rescore_current_model(csv_rows):
          TODAY'S scoring/gate LOGIC over LAST WEEK'S factor VALUES, not a
          full re-derivation.
       2. simReturn/forecastReturn (not archived per-week -- only the
-         current simulations.json exists) and sentiment/insiders/short-
-         interest (same problem, and using TODAY's snapshot as a stand-in
-         would be lookahead bias -- built from data that didn't exist yet
-         at the snapshot date). All four are passed as empty/missing to
-         score_rows. This is harmless to relative ranking, not a silent
-         corruption: a factor with the IDENTICAL rank for every ticker
-         (missing) just adds the same constant to every score, changing no
-         comparison between tickers."""
+         current simulations.json exists) and sentiment/insiders (same
+         problem, and using TODAY's snapshot as a stand-in would be
+         lookahead bias -- built from data that didn't exist yet at the
+         snapshot date). These are passed as empty/missing to score_rows.
+         This is harmless to relative ranking, not a silent corruption: a
+         factor with the IDENTICAL rank for every ticker (missing) just
+         adds the same constant to every score, changing no comparison
+         between tickers.
+
+         short_interest/short_volume_ratio are NOT in this list -- three
+         of their four underlying columns (shortPctOfFloatFinra/
+         shortDaysToCover/shortChangePercent/shortVolumeRatio) ARE
+         archived per-week, just under different key names than
+         scoring.load_short_interest_scores' own pctOfFloat/daysToCover/
+         changePercent/shortVolumeRatio (see _week_factor_observations'
+         own short_interest_scores remap for the same fix on the IC-check
+         side) -- remapped below instead of left missing."""
     # An equity REIT whose archived forwardPE was meaningless (blank score, "NA") is rankable
     # again once it is on FFO (see _apply_reit_ffo_asof): include it like main's own gate would.
     def scored(r):
@@ -629,7 +571,16 @@ def _rescore_current_model(csv_rows):
     rows = [(r["ticker"], r) for r in csv_rows if r.get("ticker") and scored(r)]
     if not rows:
         return {}, {}
-    scored = sorted(score_rows(rows), key=lambda item: item[2])
+    short_interest_scores = {
+        t: {
+            "pctOfFloat": _f(r.get("shortPctOfFloatFinra")),
+            "daysToCover": _f(r.get("shortDaysToCover")),
+            "changePercent": _f(r.get("shortChangePercent")),
+            "shortVolumeRatio": _f(r.get("shortVolumeRatio")),
+        }
+        for t, r in rows
+    }
+    scored = sorted(score_rows(rows, short_interest_scores=short_interest_scores), key=lambda item: item[2])
     n = len(scored)
     ratings = {symbol: rating_for_percentile(i / n) for i, (symbol, _, _) in enumerate(scored)}
     pcts = {symbol: i / n for i, (symbol, _, _) in enumerate(scored)}
@@ -1060,6 +1011,16 @@ ENTRY_TRIGGER_GATES = {"daily_move"}  # reasons the entry rule overrides (replac
 # band drives.
 ENTRY_TRIGGER_SD_MIN = 0.2
 ENTRY_TRIGGER_SD_MAX = 0.8
+ENTRY_THEME_NET_LIMIT = 0.05
+_TICKER_THEMES_FILE = os.path.join("data", "ticker_themes.json")
+
+
+def _load_ticker_themes():
+    try:
+        with open(_TICKER_THEMES_FILE) as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 def _entry_rule_overlay(current_records, rows_by_ticker, paths, ohlc, sigmas, intra=None, cut=None):
@@ -1133,7 +1094,7 @@ def _entry_rule_overlay(current_records, rows_by_ticker, paths, ohlc, sigmas, in
         if not is_long and (sec_w < -ENTRY_SECTOR_NET_LIMIT or ind_w < -ENTRY_INDUSTRY_NET_LIMIT_SHORT):
             continue
         th_w = [theme_net.get(th, 0.0) for th in themes.get(r["ticker"], [])]
-        if (is_long and any(w > NET_LIMIT_THEME for w in th_w)) or (not is_long and any(w < -NET_LIMIT_THEME for w in th_w)):
+        if (is_long and any(w > ENTRY_THEME_NET_LIMIT for w in th_w)) or (not is_long and any(w < -ENTRY_THEME_NET_LIMIT for w in th_w)):
             continue
         push = style_sign(styles.get(r["ticker"])) * (1 if is_long else -1)  # how this entry moves the tilt
         if push * style_tilt > STYLE_TILT_LIMIT:
@@ -1250,6 +1211,20 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
     # days (not the old "7 calendar days," which drifted between 3 and 5
     # trading days depending on where the weekend/a holiday fell).
     exit_cutoff = (screen_date + timedelta(days=12)).isoformat()
+    # Bug fix, 2026-10-29: _earnings_blocks (and the other exit_cutoff-
+    # dependent gates) must NOT be checked against the 12-day scan buffer
+    # above -- that's a loose outer bound for _window_series only, not the
+    # real ~5-trading-day holding window, and using it let an earnings
+    # date up to 12 calendar days out wrongly block a position that would
+    # already be closed (confirmed live: DEC blocked for its Nov-4
+    # earnings on a week whose actual 5-trading-day exit was Oct-30,
+    # because exit_cutoff reached all the way to Nov-4). gate_exit_cutoff
+    # approximates the real exit before any ticker's price path exists
+    # yet (used only for the pre-pass continuation check below); each
+    # ticker's own _records_for gate check instead uses its OWN trimmed
+    # path's real last bar (see "gate_exit = path[-1][0]" below), which is
+    # exact rather than an approximation.
+    gate_exit_cutoff = (screen_date + timedelta(days=7)).isoformat()
 
     with open(csv_path, newline="") as f:
         rows = list(csv.DictReader(f))
@@ -1293,7 +1268,7 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
     for row in rows:
         ticker = row.get("ticker")
         if ticker:
-            actual_group_now[ticker], _ = _group_for(row.get("rating"), row, entry_cutoff, exit_cutoff)
+            actual_group_now[ticker], _ = _group_for(row.get("rating"), row, entry_cutoff, gate_exit_cutoff)
 
     for row in rows:
         ticker = row.get("ticker")
@@ -1338,7 +1313,12 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
             path = paths.get(row.get("ticker"))
             if not path:
                 continue
-            group, reasons = _group_for(rating_of(row), row, entry_cutoff, exit_cutoff)
+            # Exact real exit for THIS ticker's gates (earnings etc.) --
+            # path's own last bar, already trimmed to HOLDING_TRADING_DAYS
+            # -- not the loose 12-day scan buffer (see gate_exit_cutoff's
+            # own comment above for why that was wrong).
+            gate_exit = path[-1][0]
+            group, reasons = _group_for(rating_of(row), row, entry_cutoff, gate_exit)
             if group is None:
                 continue
             sign = -1.0 if group.startswith("short") else 1.0  # long_* and hold both held long
@@ -1372,10 +1352,8 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
         [(r["ticker"], _f(r.get("score"))) for r in rows if r.get("ticker") and _f(r.get("score")) is not None]
     )
     actual_records = _records_for(lambda row: row.get("rating"), lambda row: actual_pct.get(row.get("ticker")))
-    _apply_net_limits(actual_records)
     rescored, current_pct = _rescore_current_model(rows)
     current_records = _records_for(lambda row: rescored.get(row.get("ticker")), lambda row: current_pct.get(row.get("ticker")))
-    _apply_net_limits(current_records)
 
     result = {
         "week": week_iso,
@@ -1429,28 +1407,41 @@ def _load_json_or_empty(path):
         return {}
 
 
-def _week_factor_observations(week_iso, csv_path, closes, daily_history):
-    """[(factor_rank_0_to_1, forward_return), ...] for every (scored ticker,
-    factor) pair in this one week's archived snapshot, reusing the same
-    price path (_window_series, 5-trading-day hold starting the first
-    session after the screen date) the rest of the backtest prices every
-    position with -- so "forward return" here means exactly what it means
-    everywhere else in this file, not a separate close-to-close shortcut.
-    factor_rank is modules.scoring.compute_factor_ranks' own 0 (best)..1
-    (worst) scale. Most factors read straight off the archived columns (no
-    re-derivation, same caveats _rescore_current_model's own docstring
-    already documents: simReturn/forecastReturn/sentiment/insiders/short-
-    interest aren't archived per-week and come back as a constant
-    "missing" rank for every ticker that week, which can only wash a real
-    factor's IC toward zero, never manufacture one) -- EXCEPT
+def _scoring_model(row):
+    """Which of score_rows' five weight columns this archived row would
+    have picked, same predicates/order score_rows itself uses -- so the
+    per-model IC breakdown (factor_rank_ic) buckets each observation
+    exactly the way that ticker was actually scored that week."""
+    sector = row.get("sector")
+    if is_financials_sector(sector):
+        return "Financials"
+    if is_utilities_sector(sector):
+        return "Utilities"
+    if is_real_estate_sector(sector):
+        return "RealEstate"
+    if is_growth_cohort(row):
+        return "Growth"
+    return "Standard"
+
+
+def _week_factor_ranks(week_iso, csv_path, daily_history):
+    """{factor_key: {ticker: rank}} for every scored ticker in this one
+    archived week -- shared reconstruction used by both factor_rank_ic
+    (paired against forward return) and factor_rank_correlation (paired
+    factor vs. factor), so neither duplicates it. factor_rank is
+    modules.scoring.compute_factor_ranks' own 0 (best)..1 (worst) scale.
+    Most factors read straight off the archived columns (no re-derivation,
+    same caveats _rescore_current_model's own docstring already
+    documents: simReturn/forecastReturn/sentiment/insiders/short-interest
+    aren't archived per-week and come back as a constant "missing" rank
+    for every ticker that week, which can only wash a real factor's IC/
+    correlation toward zero, never manufacture one) -- EXCEPT
     sectorRelStrength, which never existed in any archived snapshot before
     this factor was added, so it's recomputed here from daily_history
     truncated to <= week_iso (same no-lookahead technique
-    _recompute_momentum_asof uses), the only way its IC can be checked
+    _recompute_momentum_asof uses), the only way it can be checked
     against weeks that predate it at all."""
     screen_date = date.fromisoformat(week_iso)
-    entry_cutoff = week_iso
-    exit_cutoff = (screen_date + timedelta(days=12)).isoformat()
     with open(csv_path, newline="") as f:
         rows = list(csv.DictReader(f))
     _apply_reit_ffo_asof(rows, screen_date)
@@ -1464,7 +1455,7 @@ def _week_factor_observations(week_iso, csv_path, closes, daily_history):
 
     scorable = [(r["ticker"], r) for r in rows if r.get("ticker") and scored(r)]
     if not scorable:
-        return []
+        return {}, []
     # analystConsensus/sentimentScore/institutionalScore/fairValueUpside/
     # guidanceDirection are all archived now (main.py's _with_short_interest
     # writes each straight from the same score dict score_rows was handed,
@@ -1476,6 +1467,29 @@ def _week_factor_observations(week_iso, csv_path, closes, daily_history):
     def _scores(field, cast=_f):
         return {t: cast(r.get(field)) for t, r in scorable if r.get(field) not in (None, "")}
 
+    # short_interest_rank/short_volume_ratio_rank read {ticker: {pctOfFloat,
+    # daysToCover, changePercent, shortVolumeRatio}} -- scoring.
+    # load_short_interest_scores' own key names, which DON'T match the
+    # archived CSV's "short"-prefixed column names
+    # (shortPctOfFloatFinra/shortDaysToCover/shortChangePercent/
+    # shortVolumeRatio -- see SCREEN_ONLY_FIELDNAMES in main.py). Every
+    # historical week was coming back with a constant "missing" rank for
+    # those two factors even though three of the four columns were
+    # archived all along -- just under the wrong keys for this lookup.
+    # Remapped here (explicit instruction, 2026-10-31) the same way
+    # analystConsensus/etc. above are reconstructed, so both factors get
+    # a real factor_rank from every week that has these columns instead
+    # of silently washing out to a null IC.
+    short_interest_scores = {
+        t: {
+            "pctOfFloat": _f(r.get("shortPctOfFloatFinra")),
+            "daysToCover": _f(r.get("shortDaysToCover")),
+            "changePercent": _f(r.get("shortChangePercent")),
+            "shortVolumeRatio": _f(r.get("shortVolumeRatio")),
+        }
+        for t, r in scorable
+    }
+
     ranks_by_factor = compute_factor_ranks(
         scorable,
         consensus_scores=_scores("analystConsensus"),
@@ -1483,7 +1497,26 @@ def _week_factor_observations(week_iso, csv_path, closes, daily_history):
         institutional_scores=_scores("institutionalScore"),
         fair_value_scores=_scores("fairValueUpside"),
         guidance_scores=_scores("guidanceDirection", cast=lambda v: v),
+        short_interest_scores=short_interest_scores,
     )
+    return ranks_by_factor, scorable
+
+
+def _week_factor_observations(week_iso, csv_path, closes, daily_history):
+    """[(factor_rank_0_to_1, forward_return, model), ...] for every (scored
+    ticker, factor) pair in this one week's archived snapshot, reusing the
+    same price path (_window_series, 5-trading-day hold starting the first
+    session after the screen date) the rest of the backtest prices every
+    position with -- so "forward return" here means exactly what it means
+    everywhere else in this file, not a separate close-to-close shortcut.
+    Ranks come from _week_factor_ranks (see its own docstring for the
+    reconstruction/caveats)."""
+    screen_date = date.fromisoformat(week_iso)
+    entry_cutoff = week_iso
+    exit_cutoff = (screen_date + timedelta(days=12)).isoformat()
+    ranks_by_factor, scorable = _week_factor_ranks(week_iso, csv_path, daily_history)
+    if not scorable:
+        return []
     out = []
     for ticker, _row in scorable:
         path = _window_series(closes.get(ticker), entry_cutoff, exit_cutoff)
@@ -1493,10 +1526,11 @@ def _week_factor_observations(week_iso, csv_path, closes, daily_history):
         if len(trimmed) < 2 or not trimmed[0][1]:
             continue
         forward_return = trimmed[-1][1] / trimmed[0][1] - 1.0
+        model = _scoring_model(_row)
         for factor, ranks in ranks_by_factor.items():
             rank = ranks.get(ticker)
             if rank is not None:
-                out.append((factor, rank, forward_return))
+                out.append((factor, rank, forward_return, model))
     return out
 
 
@@ -1532,42 +1566,110 @@ def _spearman(xs, ys):
 FACTOR_IC_MIN_OBS = 50  # below this, one factor's IC is too noisy on this sample to show
 
 
+SCORING_MODELS = ("Standard", "Financials", "Utilities", "RealEstate", "Growth")
+
+
+def _ic_entry(label, obs):
+    """{"label", "ic", "n"} for one pooled (rank, forward_return) list --
+    None in both if the group is too thin to not mean anything."""
+    n = len(obs)
+    if n < FACTOR_IC_MIN_OBS:
+        return {"label": label, "ic": None, "n": n}
+    rho = _spearman([o[0] for o in obs], [o[1] for o in obs])
+    return {"label": label, "ic": None if rho is None else round(-rho, 4), "n": n}
+
+
 def factor_rank_ic(history_dir, closes, daily_history):
-    """{factor_key: {"label", "ic", "n"}} -- per-factor Spearman rank IC
-    (see _spearman), pooled across EVERY archived weekly snapshot and
-    every scored ticker that week: correlation between a ticker's rank on
-    that factor (0 = best) and its ACTUAL forward return over the
-    backtest's own 5-trading-day hold (see _week_factor_observations).
-    Sign is flipped so POSITIVE means "ranked better -> actually did
-    better" (rank 0 = best but low rank should pair with a HIGH forward
-    return, i.e. a good factor's raw Spearman(rank, forward_return) is
-    NEGATIVE; this returns -that, so the number reads the same direction
-    as every other "IC" figure this project's comments already cite).
-    A factor with fewer than FACTOR_IC_MIN_OBS pooled observations (e.g.
-    insiders/guidance, which are nearly always a flat "missing" rank in
-    the archived snapshots) comes back with ic=None rather than a number
-    built on too little real variance to mean anything.
+    """{factor_key: {"label", "ic", "n", "byModel": {model: {"ic", "n"}}}}
+    -- per-factor Spearman rank IC (see _spearman), pooled across EVERY
+    archived weekly snapshot and every scored ticker that week:
+    correlation between a ticker's rank on that factor (0 = best) and its
+    ACTUAL forward return over the backtest's own 5-trading-day hold (see
+    _week_factor_observations). Sign is flipped so POSITIVE means "ranked
+    better -> actually did better" (rank 0 = best but low rank should pair
+    with a HIGH forward return, i.e. a good factor's raw Spearman(rank,
+    forward_return) is NEGATIVE; this returns -that, so the number reads
+    the same direction as every other "IC" figure this project's comments
+    already cite).
+
+    The top-level "ic"/"n" are pooled across ALL five scoring models
+    (what FACTOR_WEIGHTS calls Standard/Financials/Utilities/RealEstate/
+    Growth -- see score_rows), exactly as before. "byModel" breaks the
+    same pooled observations out per model instead (via _scoring_model,
+    the same sector/cohort predicates score_rows itself uses to pick a
+    ticker's weight column that week) -- the total can mix in a sector-
+    specific effect that doesn't hold (or holds even harder) in just one
+    model's own column, which the total alone can't show.
+
+    A factor/model combo with fewer than FACTOR_IC_MIN_OBS pooled
+    observations (e.g. insiders/guidance, which are nearly always a flat
+    "missing" rank in the archived snapshots, or any factor sliced down
+    to a thin sector like RealEstate) comes back with ic=None rather than
+    a number built on too little real variance to mean anything.
 
     `closes`/`daily_history` are build_backtest's own already-loaded (and
     inactive-ticker-merged) dicts, passed in rather than reloaded here --
     same "load each raw file exactly once" reasoning build_backtest's own
     docstring gives for threading them through _build_week."""
     obs_by_factor = {}
+    obs_by_factor_model = {}
     for week_iso, path in _history_files(history_dir):
-        for factor, rank, forward_return in _week_factor_observations(week_iso, path, closes, daily_history):
+        for factor, rank, forward_return, model in _week_factor_observations(week_iso, path, closes, daily_history):
             obs_by_factor.setdefault(factor, []).append((rank, forward_return))
+            obs_by_factor_model.setdefault(factor, {}).setdefault(model, []).append((rank, forward_return))
     result = {}
     for factor, (label, *_weights) in FACTOR_WEIGHTS.items():
-        obs = obs_by_factor.get(factor, [])
-        n = len(obs)
-        if n < FACTOR_IC_MIN_OBS:
-            result[factor] = {"label": label, "ic": None, "n": n}
-            continue
-        ranks = [o[0] for o in obs]
-        fwds = [o[1] for o in obs]
-        rho = _spearman(ranks, fwds)
-        result[factor] = {"label": label, "ic": None if rho is None else round(-rho, 4), "n": n}
+        entry = _ic_entry(label, obs_by_factor.get(factor, []))
+        by_model = obs_by_factor_model.get(factor, {})
+        entry["byModel"] = {model: _ic_entry(label, by_model.get(model, [])) for model in SCORING_MODELS}
+        result[factor] = entry
     return result
+
+
+def factor_rank_correlation(history_dir, daily_history):
+    """{"factors": [key, ...], "matrix": [[corr_or_None, ...], ...]} --
+    pairwise Spearman rank correlation between every two FACTOR_WEIGHTS
+    factors' own ranks (NOT vs. forward return like factor_rank_ic --
+    factor vs. factor). Each archived week contributes one (rankA, rankB)
+    observation per ticker scored on both factors that week, pooled
+    across every archived week exactly the way factor_rank_ic pools
+    (rank, forward_return) pairs. Lets the Scoring tab show which two
+    factors are measuring nearly the same thing (|corr| close to 1) vs.
+    genuinely independent signals (close to 0) -- e.g. confirming
+    fair_value's own near-zero empirical correlation with sector_pe/
+    analyst_conviction cited in scoring.load_fair_value_scores' docstring,
+    without having to take that docstring's word for it. Same order both
+    ways; diagonal is always 1.0; a cell stays None below
+    FACTOR_IC_MIN_OBS paired observations."""
+    factor_keys = list(FACTOR_WEIGHTS.keys())
+    index = {key: i for i, key in enumerate(factor_keys)}
+    pair_obs = {}
+    for week_iso, path in _history_files(history_dir):
+        ranks_by_factor, scorable = _week_factor_ranks(week_iso, path, daily_history)
+        if not scorable:
+            continue
+        present = [fa for fa in factor_keys if ranks_by_factor.get(fa)]
+        for i, fa in enumerate(present):
+            ra = ranks_by_factor[fa]
+            for fb in present[i + 1 :]:
+                rb = ranks_by_factor[fb]
+                common = ra.keys() & rb.keys()
+                if common:
+                    pair_obs.setdefault((fa, fb), []).extend((ra[t], rb[t]) for t in common)
+    n = len(factor_keys)
+    matrix = [[None] * n for _ in range(n)]
+    for i in range(n):
+        matrix[i][i] = 1.0
+    for (fa, fb), obs in pair_obs.items():
+        if len(obs) < FACTOR_IC_MIN_OBS:
+            continue
+        rho = _spearman([o[0] for o in obs], [o[1] for o in obs])
+        if rho is not None:
+            rho = round(rho, 4)
+        i, j = index[fa], index[fb]
+        matrix[i][j] = rho
+        matrix[j][i] = rho
+    return {"factors": factor_keys, "matrix": matrix}
 
 
 def build_backtest(history_dir, daily_file, hourly_file=None):
@@ -1613,4 +1715,9 @@ def build_backtest(history_dir, daily_file, hourly_file=None):
         # across every archived week (see factor_rank_ic's own docstring)
         # -- surfaced on the Scoring tab next to each factor's weight.
         "factorIC": factor_rank_ic(history_dir, closes, daily_history),
+        # Factor-vs-factor Spearman correlation matrix (see
+        # factor_rank_correlation's own docstring) -- surfaced on the
+        # Scoring tab next to factorIC, same "pooled across every
+        # archived week" convention.
+        "factorCorrelation": factor_rank_correlation(history_dir, daily_history),
     }

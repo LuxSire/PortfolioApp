@@ -37,8 +37,9 @@ import type {
 const RF = 0
 
 // Entry-gate check, mirroring RecommendationsView.tsx's
-// buildRejectionReasons (trend/earnings/low-vol/sim-return/short-growth
-// gates) by hand -- explicit instruction, 2026-10-19: a held Strong Buy/
+// buildRejectionReasons (earnings/low-vol/sim-return gates -- trend and
+// short-growth were both removed as gates, 2026-11-13/14) by hand --
+// explicit instruction, 2026-10-19: a held Strong Buy/
 // Strong Sell that would be blocked for a NEW entry gets a red exclamation
 // mark next to Rating. See TickerInfo's own comment on why this is
 // duplicated rather than imported (RecommendationsView.tsx's version is
@@ -47,16 +48,13 @@ const RF = 0
 // track). Constants copied from RecommendationsView.tsx -- keep in sync by
 // hand, same as every other cross-file duplicated constant in this app
 // (ENTRY_SECTOR_NET_LIMIT and friends).
-const GATE_TREND_NO_BUY = 20
-const GATE_TREND_NO_SELL = 80
 const GATE_EARNINGS_BLOCK_DAYS = 7
 const GATE_VOL_MIN_ANNUALIZED = 0.05
-const GATE_SHORT_GROWTH_CEILING = 0.1
-
 function heldPositionBlockedReason(
   rating: string | null,
   side: 'Long' | 'Short',
   trend: number | null,
+  trendR10: number | null,
   earningsTimestampStart: number | null,
   priceVolAnnualized: number | null,
   simReturn: number | null,
@@ -65,11 +63,10 @@ function heldPositionBlockedReason(
   now: number
 ): string | null {
   if (side === 'Long' ? rating !== 'Strong Buy' : rating !== 'Strong Sell') return null
-  if (typeof trend === 'number' && Number.isFinite(trend)) {
-    if (side === 'Long' ? trend < GATE_TREND_NO_BUY : trend > GATE_TREND_NO_SELL) {
-      return `Trend ${trend.toFixed(0)}`
-    }
-  }
+  // Trend gate removed, explicit instruction 2026-11-13 -- see
+  // RecommendationsView.tsx's trendBlocks comment. Short run-up gate
+  // removed, explicit instruction 2026-11-14 -- see
+  // RecommendationsView.tsx's shortRunUpBlocksEntry comment.
   if (earningsTimestampStart !== null) {
     const daysAway = (earningsTimestampStart * 1000 - now) / 86400000
     if (daysAway > 0 && daysAway <= GATE_EARNINGS_BLOCK_DAYS) {
@@ -85,15 +82,8 @@ function heldPositionBlockedReason(
   if (side === 'Short' && simReturn !== null && simReturn > 0) {
     return `Sim return +${(simReturn * 100).toFixed(1)}%`
   }
-  if (
-    side === 'Short' &&
-    revenueGrowth !== null &&
-    eulerRevGrowth1y !== null &&
-    revenueGrowth > GATE_SHORT_GROWTH_CEILING &&
-    eulerRevGrowth1y > GATE_SHORT_GROWTH_CEILING
-  ) {
-    return `Growth too high`
-  }
+  // Never-short-high-growth gate removed, explicit instruction 2026-11-14
+  // -- see RecommendationsView.tsx's shortGrowthBlocksEntry comment.
   return null
 }
 
@@ -628,6 +618,7 @@ export default function PositionsView() {
             upd: row.lastDownload || null,
             rating: row.rating || null,
             trend: toNum(row.trend),
+            trendR10: toNum(row.trendR10),
             priceVolAnnualized: toNum(row.priceVolAnnualized),
             eulerRevGrowth1y: toNum(row.eulerRevGrowth1y),
           }
@@ -831,6 +822,7 @@ export default function PositionsView() {
               info?.rating ?? null,
               shares > 0 ? 'Long' : 'Short',
               info?.trend ?? null,
+              info?.trendR10 ?? null,
               info?.ern ?? null,
               info?.priceVolAnnualized ?? null,
               tickerSimReturn[ticker] ?? null,
@@ -1621,7 +1613,7 @@ export default function PositionsView() {
                 </td>
               </tr>
             )}
-            {sectorRanking.map((group) =>
+            {sectorRanking.map((group, gi) =>
               {
 
                 const GroupIcon = getSectorIcon(group.sector)
@@ -1646,7 +1638,7 @@ export default function PositionsView() {
                   // red below -0.1% -- see assetPnlClass in colorRules.js.
                   const namePnlClass = assetPnlClass(r.dayPnl, netLiq)
                   return (
-                    <tr key={r.ticker}>
+                    <tr key={r.ticker} className={i === 0 && gi > 0 ? 'sector-boundary' : undefined}>
                       {i === 0 && (
                         <td className="col-left sector-group-cell" rowSpan={group.rows.length} title={`Gross exposure ${fmtMoney(group.gross)} · net ${fmtMoney(group.net)}`}>
                           <span className="sector-group-label">

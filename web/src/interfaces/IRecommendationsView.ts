@@ -49,9 +49,14 @@ export interface Candidate {
   // and falls back to shortPercentOfFloat only when FINRA doesn't report
   // the ticker (thinly shorted, or delisted/renamed since).
   shortPctOfFloatFinra?: number | null
-  // Same 4-leg blended short-interest rank (pctOfFloat/daysToCover/
-  // changePercent/shortVolumeRatio) ScreenerView.tsx's own Subrank and
-  // AssetView.tsx's "Short Interest (blend)" stat show -- see
+  // FINRA's own days-to-cover (shares short / average daily volume) --
+  // used alongside shortPctOfFloatFinra by squeezeRiskLine to spot a
+  // heavily-shorted name that just popped (short covering, not fresh
+  // demand), not scored/ranked on its own anywhere else.
+  shortDaysToCover?: number | null
+  // Same 3-leg blended short-interest rank (pctOfFloat/daysToCover/
+  // changePercent) ScreenerView.tsx's own Subrank and AssetView.tsx's
+  // "Short Interest (blend)" stat show -- see
   // screenerFactors.computeShortInterestRanks' own docstring. A 1-based
   // ordinal rank (best = 1), computed once over the whole universe on
   // tickerScreener, not a per-candidate recompute.
@@ -65,6 +70,27 @@ export interface Candidate {
   // tickerScreener like revenueGrowth/forwardPE, same "own file, spread
   // into each Candidate" pattern.
   eulerRevGrowth1y?: number | null
+  // Earnings-side counterparts of revenueGrowth/eulerRevGrowth1y above, same
+  // "own file, spread into each Candidate" pattern: earningsGrowth is the
+  // SCORED current-growth blend (see modules.derive.reconcile_earnings_growth),
+  // estimateGrowth1y the forward consensus estimate (main.SCREEN_FIELDNAMES).
+  earningsGrowth?: number | null
+  // "eg-turnaround" when earningsGrowth is null because the trailing FY
+  // went loss -> profit (see modules.derive.fy_diluted_eps_growth) -- a %
+  // off a <=0 prior-year base is meaningless, so earningsGrowth itself is
+  // left blank for this case. earningsGrowthLine uses this to label the
+  // fwdEps0y/fwdEps1y-based forward figure as a turnaround instead of
+  // just omitting the whole bullet.
+  earningsGrowthSource?: string | null
+  estimateGrowth1y?: number | null
+  // fwdEps1y is also forwardEps (see that field's own comment) -- kept
+  // separately too since earningsGrowthLine needs BOTH fwdEps0y and
+  // fwdEps1y together for its fwdEps1y/fwdEps0y-1 fallback, not just the
+  // single post-blend forwardEps value.
+  fwdEps0y?: number | null
+  fwdEps1y?: number | null
+  operatingMargins?: number | null
+  epsVolatility?: number | null
   // yfinance's own raw forward P/E ratio, and forwardEps -- the POST-
   // BLEND figure (50/50 yfinance/Eulerpool, see modules.derive.
   // reconcile_forward_eps), NOT yfinance's unblended forwardEps -- both
@@ -181,9 +207,16 @@ export interface Candidate {
   // fallback for the daily-move gate when the page can't compute it live.
   dailyMove?: number | null
   dailyMoveZ?: number | null
-  // 10-day Trend Score (modules/derive.py's reconcile_trend), 0-100 -- an
-  // entry FILTER only (no long <= 30, no short >= 70), not scored.
+  // 10-day Trend Score (modules/derive.py's reconcile_trend), 0-100 --
+  // informational only (trendLine) now, no longer an entry gate (removed,
+  // explicit instruction 2026-11-13 -- see trendBlocks' own comment).
   trend?: number | null
+  // Raw (non-percentile) 10-day price return behind `trend` above -- was
+  // an absolute short-side guard (shortRunUpBlocksEntry), removed
+  // entirely, explicit instruction 2026-11-14 (see that function's own
+  // comment). Shown informationally on a card only via trendLine's own
+  // zone text, not read anywhere else now.
+  trendR10?: number | null
   // Sector relative strength vs. market, 60 trading days trailing (see
   // modules/derive.py's reconcile_sector_relative_strength) -- the
   // sector's own trailing return minus the equal-weighted market's,

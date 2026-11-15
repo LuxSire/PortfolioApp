@@ -17,7 +17,7 @@ import statistics
 from datetime import date, timedelta
 
 from modules.scoring import clamp_eps_revision
-from modules.sector_groups import get_sector_group
+from modules.sector_groups import get_sector_group, get_sector_group_weighted
 
 
 def to_float(x):
@@ -1763,12 +1763,20 @@ def reconcile_sector_relative_strength(data, daily_history):
         rel_strength[sector] = sum(rets) / len(rets) - market_trail
 
     for ticker, row in data.items():
-        industry = row.get("sector")
-        if not industry:
+        # row["sectors"] (main.apply_sector_overrides' curated weighted
+        # list) when a ticker has a multi-industry split -- e.g. AMZN's
+        # Internet Retail/Software - Infrastructure blend -- else just the
+        # single row["sector"] at weight 1.0, same result a pre-multi-
+        # industry ticker always had.
+        sectors = row.get("sectors") or ([{"industry": row["sector"], "weight": 1.0}] if row.get("sector") else [])
+        if not sectors:
             continue
-        sector = get_sector_group(industry)
-        if sector in rel_strength:
-            row["sectorRelStrength"] = round(rel_strength[sector], 6)
+        group_weights = get_sector_group_weighted(sectors)
+        total_weight = sum(w for g, w in group_weights.items() if g in rel_strength)
+        if not total_weight:
+            continue
+        blended = sum(rel_strength[g] * w for g, w in group_weights.items() if g in rel_strength) / total_weight
+        row["sectorRelStrength"] = round(blended, 6)
 
 
 # Daily-move gate input -- explicit instruction (2026-10-01): block a NEW
@@ -1985,6 +1993,19 @@ def reconcile_trend(data, daily_history, hourly_history=None):
     for i, ticker in enumerate(ordered):
         pct = (i / (n - 1) * 100.0) if n > 1 else 50.0
         data[ticker]["trend"] = round(pct, 2)
+    # Raw (non-cross-sectional) 10-day price return, alongside the
+    # percentile above -- explicit instruction, 2026-10-29, after SGRY
+    # (+13.4% r10 ahead of its acquisition) and VSAT both ran up hard in
+    # absolute terms while still ranking mid-pack on `trend`'s own
+    # cross-sectional percentile (the rest of the universe was moving too
+    # that week, diluting their relative rank) -- a short gate that only
+    # looks at relative rank can miss a stock that is, in absolute terms,
+    # already running against the short thesis. See
+    # _short_run_up_blocks (modules/backtest.py) and shortRunUpBlocksEntry
+    # (RecommendationsView.tsx) for where this gets used as an absolute
+    # guard, independent of `trend`'s own percentile gate.
+    for ticker, v in raw.items():
+        data[ticker]["trendR10"] = round(v["r10"], 4)
 
 # --------------------------------------------------------------------------- #
 #  Mean reversion -- RETIRED                                                  #

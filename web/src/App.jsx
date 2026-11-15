@@ -18,6 +18,7 @@ import DatasetView from './pages/DatasetView'
 import ScoringView from './pages/ScoringView'
 import BacktestingView from './pages/BacktestingView'
 import MathsView from './pages/MathsView'
+import AssetsView from './pages/AssetsView'
 
 const TABS = [
   { key: 'positions', label: 'Positions' },
@@ -36,6 +37,7 @@ const TABS = [
   { key: 'dataset', label: 'Dataset' },
   { key: 'scoring', label: 'Scoring' },
   { key: 'maths', label: 'Maths' },
+  { key: 'assets', label: 'Assets' },
 ]
 
 export default function App() {
@@ -79,6 +81,7 @@ export default function App() {
       {tab === 'scoring' && <ScoringView />}
       {tab === 'backtesting' && <BacktestingView />}
       {tab === 'maths' && <MathsView />}
+      {tab === 'assets' && <AssetsView />}
       </div>
     </div>
   )

@@ -79,11 +79,15 @@ export interface GroupStats {
 // app doesn't actually enforce. The signal itself is unchanged
 // (unweighted, informational card line) -- only this module's gate use
 // of it is gone.
-// growth is SHORT-ONLY (mirroring RecommendationsView.tsx's
-// growthBlocksShortEntry exactly -- 10% revenue-growth ceiling) -- added
-// after backtest.py was found out of sync with the live gate (S/PANW
-// both showed up as clean short_strong_sell weeks with an ugly loss when
-// the live app would already refuse to short either today).
+// growth (SHORT-ONLY, 10% revenue-growth ceiling) was added after
+// backtest.py was found out of sync with the live gate (S/PANW both
+// showed up as clean short_strong_sell weeks with an ugly loss when the
+// live app would already refuse to short either today), then REMOVED
+// from the backtest itself, 2026-11-04, after testing showed the blocked
+// population had a POSITIVE forward return -- i.e. it was costing return,
+// not protecting it. Removed from the live gate too (RecommendationsView.
+// tsx's shortGrowthBlocksEntry, ib_server.py, modules/portfolio_
+// optimizer.py), explicit instruction 2026-11-14.
 // short_interest (a 30%-of-float hard gate) was added the same way, then
 // RETIRED again later -- explicit instruction, after a full 5 backtested
 // weeks showed it excluded names that compounded +16.95%, almost double
@@ -104,17 +108,22 @@ export interface GroupStats {
 // gate (RecommendationsView.tsx/ib_server.py/portfolio_optimizer.py still
 // have it), not something modules/backtest.py's _long_gate_reasons/
 // _short_gate_reasons can fire anymore.
-export type GateReason = 'sim_return' | 'trend' | 'growth' | 'earnings' | 'low_vol' | 'sector_limit' | 'theme_limit' | 'style_limit'
+// trend (explicit instruction, 2026-11-13) and run_up (explicit
+// instruction, 2026-11-14) are both REMOVED gates too now -- backtesting
+// showed each one's blocked population did as well or better than what
+// was actually traded instead (trend) or showed no real edge over just
+// taking the short (run_up, n=36 blocked). modules/backtest.py's
+// _trend_blocks/_short_run_up_blocks are both stubbed to always return
+// False, so neither can fire anymore -- kept in this union only so old
+// archived blockedBy arrays (written before the removal) still type-check.
+export type GateReason = 'trend' | 'run_up' | 'growth' | 'earnings' | 'low_vol'
 
 export const GATE_REASON_LABEL: Record<GateReason, string> = {
-  sim_return: 'Simulation return (wrong direction)',
   trend: 'Trend filter (no long <20, no short >80)',
+  run_up: 'Absolute 10-day run-up too strong to short (>=10%), independent of Trend rank',
   growth: 'Revenue growth too strong to short (>10%)',
   earnings: 'Earnings within the week',
   low_vol: 'Volatility too low (<5% annualized, likely acquisition-capped)',
-  sector_limit: 'Net industry (>5% long / >3% short) or sector >5% limit (weakest-ranked name dropped)',
-  theme_limit: 'Net theme >5% limit (weakest-ranked name dropped)',
-  style_limit: 'Defensive vs Growth tilt beyond ±20% (weakest-ranked name dropped)',
 }
 
 export interface BacktestTicker {

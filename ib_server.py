@@ -245,6 +245,7 @@ from modules.IBApp import IBApp
 from ib_insync import ContFuture, Future
 from modules.styles import STYLE_TILT_LIMIT, load_ticker_styles, style_sign
 from main import (
+    HISTORY_DIR,
     IB_REFRESH_COOLDOWN_SECONDS,
     OUTPUT_CSV,
     RATED_FOR_EXTRAS,
@@ -271,6 +272,7 @@ from modules.news_sentiment import (
 )
 from modules.eulerpool import FAIR_VALUE_FILE, FORWARD_EPS_FILE, GRADES_FILE, SHORT_VOLUME_FILE
 from modules.scoring import FACTOR_WEIGHTS, most_recent_completed_trading_day, most_recent_expected_ib_bar_date
+from modules.sector_groups import EXACT as SECTOR_GROUP_EXACT
 from modules.sec_edgar import FORM4_FILE, THIRTEENF_FILE, THIRTEENF_HOLDERS_FILE, XBRL_FACTS_FILE
 from modules.social_sentiment import SENTIMENT_FILE
 from modules.theme_classifier import TAXONOMY_FILE, TICKER_THEMES_FILE
@@ -575,7 +577,7 @@ DATASETS = [
         "path": SHORT_VOLUME_FILE,
         "label": "Daily short-volume ratio (Eulerpool)",
         "command": "python main.py eulerpool",
-        "notes": "10-trading-day trailing average of FINRA's own daily short-sale volume tape, same-day snapshot, always refetched -- feeds scoring.short_interest_rank as a fourth leg alongside the FINRA biweekly settlement fields above",
+        "notes": "10-trading-day trailing average of FINRA's own daily short-sale volume tape, same-day snapshot, always refetched -- feeds scoring.short_volume_ratio_rank, its own standalone factor (split out of short_interest_rank 2026-10-31)",
         "network": "Eulerpool",
         "run": {"kind": "subprocess", "argv": ["main.py", "eulerpool"]},
     },
@@ -1560,7 +1562,7 @@ async def open_orders_loop():
 # ---------------------------------------------------------------------- #
 #  Automatic take-profit orders                                          #
 # ---------------------------------------------------------------------- #
-# Weekdays 16:00-22:00 Europe/Rome, every TAKE_PROFIT_CHECK_SECONDS: for each
+# Weekdays 10:00-16:00 America/New_York, every TAKE_PROFIT_CHECK_SECONDS: for each
 # HELD position (cash equivalents excluded) whose live price is >=
 # TAKE_PROFIT_TRIGGER_SD sd in its favour vs. the previous close, AND has
 # moved no more than TAKE_PROFIT_MAX_STEP_SD sd over the last hour (checked every TAKE_PROFIT_CHECK_SECONDS),
@@ -1579,13 +1581,22 @@ from modules.derive import DAILY_MOVE_MIN_DAYS, DAILY_MOVE_SD_DAYS  # noqa: E402
 
 AUTO_TAKE_PROFIT_ENABLED = os.getenv("AUTO_TAKE_PROFIT", "1") != "0"
 AUTO_TAKE_PROFIT_DRY_RUN = os.getenv("AUTO_TAKE_PROFIT_DRY_RUN", "0") == "1"
-TAKE_PROFIT_WINDOW = ((16, 0), (22, 0))   # Europe/Rome local time, weekdays
+# Window and every timestamp this robot uses are anchored to America/New_York
+# (explicit instruction, 2026-10-26), not the server's local time zone -- NYSE
+# hours are what this is actually tracking, and a Rome- (or any other-)
+# local-time window drifts against them for a week every spring/fall, during
+# the gap between the US and Europe's own DST switchovers (seen live:
+# 2026-10-25 Europe fell back a week before the US does, so a Rome-anchored
+# 16:00-22:00 window started an hour late against the market it's supposed
+# to track). Anchoring to the market's own zone has no such gap, in either
+# direction, on either side of the Atlantic.
+TAKE_PROFIT_WINDOW = ((10, 0), (16, 0))   # America/New_York local time, weekdays
 TAKE_PROFIT_CHECK_SECONDS = 600           # every 10 minutes
 TAKE_PROFIT_MAX_STEP_SD = 0.5             # max move over the stability lookback
 TAKE_PROFIT_STABILITY_SECONDS = 3600      # stability lookback: 1 hour (was 10 minutes), same as the backtest
 TAKE_PROFIT_STATE_FILE = os.path.join(IB_DIR, "take_profit_orders.json")
 TAKE_PROFIT_LOG_FILE = os.path.join(IB_DIR, "take_profit_orders.log")
-_TP_ROME = ZoneInfo("Europe/Rome")
+_TP_TZ = ZoneInfo("America/New_York")
 _tp_bases = {"date": None, "base": {}}    # {ticker: (prev_close, sd)} for today
 _tp_prev_price = {}                       # {ticker: [(epoch, price)]} recent samples, ~2h kept
 
@@ -1632,8 +1643,15 @@ def _tp_log(entry):
         cur_txt = "n/a" if cur is None else f"{cur:.2f}"
         gain_txt = "" if gain is None else f", +{gain:.2f}"
         sharpe_txt = f" (Sharpe {cur_txt} -> {entry['updatedSharpe']:.2f}{gain_txt})"
+    # Day performance + sigma multiplier of the move vs. prevClose at order
+    # time -- explicit instruction, 2026-11-10, so the feed shows WHAT move
+    # triggered the order, not just the resulting Sharpe gain.
+    move_txt = ""
+    day_pct, move_sd = entry.get("dayPct"), entry.get("moveSd")
+    if day_pct is not None and move_sd is not None:
+        move_txt = f" [{day_pct:+.2%}, {move_sd:+.2f}σ vs prev close]"
     _tp_event("order", f"{label}{verb} {entry.get('action')} {entry.get('quantity')} {entry.get('ticker')} LMT "
-                       f"{entry.get('limit')}{sharpe_txt}", order=entry)
+                       f"{entry.get('limit')}{sharpe_txt}{move_txt}", order=entry)
     with open(TAKE_PROFIT_LOG_FILE, "a") as f:
         f.write(line + "\n")
 
@@ -1712,18 +1730,17 @@ def _tp_all_ratings():
 # write_sorted_screen_csv, so this is just the row's own file-order index / n,
 # same as recommendations.py's percentile_by_ticker -- no need to re-sort).
 # Never a ticker already held (no adding to an open position).
-# Trigger (explicit instruction, 2026-10-23, replaces the old
-# ENTRY_TRIGGER_SD_MIN/_MAX band): a single-sided cap, not a band -- the live
-# move FAVOURING the position (a Strong Buy trading below its previous close,
-# a Strong Sell trading above it) must be no more than ENTRY_TRIGGER_SD_MAX
-# sd; there's no floor any more, so a candidate that hasn't moved favourably
-# at all yet still qualifies (zero move is not "no setup", it just means
-# nothing to react to is needed first). A move AGAINST the position doesn't
-# count against this cap -- it still has to clear every other gate, including
-# the Sharpe check below, on its own merits. Deliberately decoupled from
-# TAKE_PROFIT_TRIGGER_SD (1.4sd, take-profit EXITS only, unchanged) -- a
-# favourable move beyond ENTRY_TRIGGER_SD_MAX is treated as already having run
-# too far, not a fresh setup.
+# Trigger (explicit instruction, 2026-11-10, replaces the old single-sided
+# favour_sd <= ENTRY_TRIGGER_SD_MAX cap): now a buy-the-dip/sell-the-high
+# FLOOR, not a cap -- the live move must have already gone INTO the dip/
+# rally (a Strong Buy trading BELOW its previous close, a Strong Sell
+# trading ABOVE it) by at least ENTRY_TRIGGER_SD_MIN_ADVERSE sd before it's
+# even a candidate. A move that's flat or the wrong way (a Strong Buy that's
+# UP, a Strong Sell that's DOWN) no longer qualifies on its own -- the whole
+# point of the change is to wait for the dip/rally rather than chase or,
+# worse, enter against the stock's own current direction. Deliberately
+# decoupled from TAKE_PROFIT_TRIGGER_SD (1.4sd, take-profit EXITS only,
+# unchanged).
 # Sharpe gate (explicit instruction, 2026-10-23): the single biggest change --
 # a candidate that clears every gate above still only gets SENT when adding
 # its exact order size to the account's current book would both IMPROVE the
@@ -1776,12 +1793,12 @@ ENTRY_INDUSTRY_NET_LIMIT_SHORT = 0.03
 # below -ENTRY_THEME_NET_LIMIT. Multi-theme tickers count fully in each theme; untagged
 # tickers in none. Mirrors modules/backtest.py NET_LIMIT_THEME.
 ENTRY_THEME_NET_LIMIT = 0.05
-# Entry trigger cap (explicit instruction, 2026-10-23) -- see the block
-# comment above: a favourable move beyond this many sd is too late to chase,
-# but there's no floor any more (replaces the old ENTRY_TRIGGER_SD_MIN/_MAX
-# band). Take-profit exits are unaffected (TAKE_PROFIT_TRIGGER_SD).
-ENTRY_TRIGGER_SD_MAX = 0.5
-ENTRY_SHARPE_DROP_TOLERANCE_PCT = 0.01  # a trade that drops Sharpe by less than 1% still counts as good (explicit instruction, 2026-10-23)
+# Entry trigger floor (explicit instruction, 2026-11-10) -- see the block
+# comment above: a candidate must have moved against its own recommendation
+# by at least this many sd (buy the dip / sell the high) before it's even
+# considered. Take-profit exits are unaffected (TAKE_PROFIT_TRIGGER_SD).
+ENTRY_TRIGGER_SD_MIN_ADVERSE = 0.5
+ENTRY_SHARPE_DROP_TOLERANCE_PCT = 0.05  # a trade that drops Sharpe by less than 5% still counts as good (explicit instruction, 2026-10-23; widened from 1% to 5%, explicit instruction 2026-11-10)
 # Size (explicit instruction, 2026-10-03): the integer number of shares whose
 # value (shares x limit price) is as close as possible to ENTRY_TARGET_PCT of
 # NetLiquidation; no order at all when the price itself is above
@@ -2061,14 +2078,20 @@ async def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozens
         if pct is None or (is_long and pct >= RESTRICTED_PCT_2) or (not is_long and pct < 1 - RESTRICTED_PCT_2):
             continue  # outside the top/bottom 2.5% of the scored universe -- not a candidate at all
         prev_close, sd = bases[ticker]
-        move_sd = (last / prev_close - 1) / sd
+        day_pct = last / prev_close - 1
+        move_sd = day_pct / sd
         # favour_sd > 0 means the move so far has gone the position's way (a
-        # Strong Buy trading below prevClose, a Strong Sell trading above
-        # it); only an upper cap applies (explicit instruction, 2026-10-23)
-        # -- no floor, so zero or even a slightly adverse move still qualifies.
+        # Strong Buy trading below prevClose -- a dip to buy, a Strong Sell
+        # trading above it -- a rally to sell into); favour_sd < 0 means the
+        # stock has moved the OTHER way (a Strong Buy trading UP, a Strong
+        # Sell trading DOWN) -- chasing it would be the opposite of buy-the-
+        # dip/sell-the-high. Buy-the-dip/sell-the-high floor (explicit
+        # instruction, 2026-11-10): only a candidate that's already moved
+        # INTO the dip/rally by at least ENTRY_TRIGGER_SD_MIN_ADVERSE sd is a
+        # fresh setup; flat or the wrong-way move no longer qualifies.
         favour_sd = -move_sd if is_long else move_sd
-        if favour_sd > ENTRY_TRIGGER_SD_MAX:
-            continue  # already run too far in its favour -- not a fresh setup
+        if favour_sd < ENTRY_TRIGGER_SD_MIN_ADVERSE:
+            continue  # hasn't moved into the dip/rally enough yet -- not a fresh setup
         # Past the trigger: from here every skip is logged (once per reason per ticker
         # per day) -- explicit instruction, so the feed shows what is being considered.
         beta_blocked = (is_long and not buy_ok) or (not is_long and not sell_ok)
@@ -2092,7 +2115,7 @@ async def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozens
             reason = (f"{ticker_styles.get(ticker)} style: Defensive vs Growth tilt {style_tilt:+.1%} "
                       f"beyond ±{STYLE_TILT_LIMIT:.0%} (growth - defensive)")
         elif not (_passes_long_gates(gate_row) if is_long else _passes_short_gates(gate_row)):
-            reason = "blocked by a Recommendations gate (trend / earnings / growth / low vol)"
+            reason = f"blocked by a Recommendations gate ({', '.join(_gate_block_reasons(gate_row, 'long' if is_long else 'short'))})"
         elif sim is not None and sgn * sim < 0:
             reason = f"simulation return {sim:+.1%} points the other way"
         # The 1-hour stability test (removed, explicit instruction 2026-10-16: no
@@ -2101,7 +2124,7 @@ async def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozens
         # an entry.
         step_sd = round(abs(last / prev_check - 1) / sd, 2) if prev_check is not None else None
         if reason:
-            _tp_entry_note(now, today, ticker, f"{ticker} ({row['rating']}) {move_sd:+.2f}σ vs prev close -- {reason}")
+            _tp_entry_note(now, today, ticker, f"{ticker} ({row['rating']}) {day_pct:+.2%} ({move_sd:+.2f}σ) vs prev close -- {reason}")
             continue
         side = 1 if is_long else -1
         raw_limit = prev_close * (1 - side * TAKE_PROFIT_LIMIT_SD * sd)
@@ -2138,7 +2161,7 @@ async def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozens
         if updated_sharpe is None or updated_sharpe <= 0 or (sharpe_floor is not None and updated_sharpe < sharpe_floor):
             cur_txt = "n/a" if current_sharpe is None else f"{current_sharpe:.2f}"
             new_txt = "n/a" if updated_sharpe is None else f"{updated_sharpe:.2f}"
-            _tp_entry_note(now, today, ticker, f"{ticker} ({row['rating']}) {move_sd:+.2f}σ vs prev close -- "
+            _tp_entry_note(now, today, ticker, f"{ticker} ({row['rating']}) {day_pct:+.2%} ({move_sd:+.2f}σ) vs prev close -- "
                                           f"Sharpe {cur_txt} -> {new_txt} doesn't improve on / isn't positive vs. the current book")
             continue
         trade = None
@@ -2148,7 +2171,8 @@ async def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozens
         entry = {"time": now.isoformat(timespec="seconds"), "tradeType": "entry", "ticker": ticker,
                  "action": "BUY" if is_long else "SELL", "rating": row["rating"], "quantity": qty, "limit": limit,
                  "limitBasis": limit_basis, "value": round(qty * limit, 2), "valuePctOfNetLiq": round(qty * limit / net_liq, 4),
-                 "prevClose": prev_close, "sd": round(sd, 6), "last": last, "moveSd": round(move_sd, 2),
+                 "prevClose": prev_close, "sd": round(sd, 6), "last": last, "dayPct": round(day_pct, 4),
+                 "moveSd": round(move_sd, 2),
                  "stepSd": step_sd, "portfolioBeta": None if beta is None else round(beta, 3),
                  "sector": sg, "sectorNet": round(sec_w, 4), "industry": industry, "industryNet": round(ind_w, 4),
                  "betaBlocked": beta_blocked, "currentSharpe": None if current_sharpe is None else round(current_sharpe, 3),
@@ -2189,7 +2213,7 @@ def _tp_watch(trade):
     Trades tab's working orders)."""
     sym = trade.contract.symbol
     o = trade.order
-    desc = f"{o.action} {int(o.totalQuantity)} {sym}"
+    desc = f"{o.action} {int(o.totalQuantity)} {sym} LMT {o.lmtPrice}"
     pending_cancel = {"handle": None}
 
     def emit(status, msg):
@@ -2341,7 +2365,7 @@ async def _tp_closing_trades(now, today, bases, held, ticks, busy, done_today, c
 
 async def _tp_check(cash):
     global trades_by_ticker
-    now = datetime.now(_TP_ROME)
+    now = datetime.now(_TP_TZ)
     if not _tp_window_open(now):
         _tp_prev_price.clear()  # stability check restarts each session
         _tp_entry_prev.clear()
@@ -2376,7 +2400,8 @@ async def _tp_check(cash):
             continue  # already handled today / need a price from 1 hour ago
         prev_close, sd = bases[ticker]
         side = 1 if shares > 0 else -1
-        move_sd = side * (last / prev_close - 1) / sd
+        day_pct = last / prev_close - 1
+        move_sd = side * day_pct / sd
         if move_sd < TAKE_PROFIT_TRIGGER_SD:
             continue
         step_sd = abs(last / prev_check - 1) / sd
@@ -2406,7 +2431,7 @@ async def _tp_check(cash):
                                     transmit=True, outside_rth=False)
         entry = {"time": now.isoformat(timespec="seconds"), "ticker": ticker, "action": action,
                  "quantity": qty, "limit": limit, "limitBasis": limit_basis, "prevClose": prev_close,
-                 "sd": round(sd, 6), "last": last, "moveSd": round(move_sd, 2), "stepSd": round(step_sd, 2),
+                 "sd": round(sd, 6), "last": last, "dayPct": round(day_pct, 4), "moveSd": round(move_sd, 2), "stepSd": round(step_sd, 2),
                  "dryRun": AUTO_TAKE_PROFIT_DRY_RUN, "placed": trade is not None,
                  "orderId": getattr(getattr(trade, "order", None), "orderId", None)}
 
@@ -2454,7 +2479,7 @@ _tp_status = {"state": "not started", "lastCheck": None, "nextCheck": None, "win
 
 
 def _tp_event(kind, message, **extra):
-    entry = {"time": datetime.now(_TP_ROME).isoformat(timespec="seconds"), "kind": kind, "message": message, **extra}
+    entry = {"time": datetime.now(_TP_TZ).isoformat(timespec="seconds"), "kind": kind, "message": message, **extra}
     with lock:
         _tp_activity.append(entry)
     try:
@@ -2510,7 +2535,7 @@ def take_profit_log_snapshot(full=False):
             "enabled": AUTO_TAKE_PROFIT_ENABLED,
             "dryRun": AUTO_TAKE_PROFIT_DRY_RUN,
             "window": f"{TAKE_PROFIT_WINDOW[0][0]:02d}:{TAKE_PROFIT_WINDOW[0][1]:02d}-"
-                      f"{TAKE_PROFIT_WINDOW[1][0]:02d}:{TAKE_PROFIT_WINDOW[1][1]:02d} Europe/Rome, weekdays",
+                      f"{TAKE_PROFIT_WINDOW[1][0]:02d}:{TAKE_PROFIT_WINDOW[1][1]:02d} America/New_York, weekdays",
             "intervalMinutes": TAKE_PROFIT_CHECK_SECONDS // 60,
             "triggerSd": TAKE_PROFIT_TRIGGER_SD,
             "limitSd": TAKE_PROFIT_LIMIT_SD,
@@ -2531,19 +2556,19 @@ async def take_profit_loop():
     cash = set(_tp_read_json(CASH_FILE).get("tickers", []))
     print(f"take-profit: armed{' (DRY RUN, no orders sent)' if AUTO_TAKE_PROFIT_DRY_RUN else ''} -- "
           f"trigger {TAKE_PROFIT_TRIGGER_SD}sd, limit {TAKE_PROFIT_LIMIT_SD}sd, max 1-hour move "
-          f"{TAKE_PROFIT_MAX_STEP_SD}sd, every {TAKE_PROFIT_CHECK_SECONDS // 60} min, 16:00-22:00 Europe/Rome")
+          f"{TAKE_PROFIT_MAX_STEP_SD}sd, every {TAKE_PROFIT_CHECK_SECONDS // 60} min, 10:00-16:00 America/New_York")
     _tp_status["state"] = "dry run" if AUTO_TAKE_PROFIT_DRY_RUN else "armed"
     _tp_event("status", f"Started ({_tp_status['state']}) -- trigger {TAKE_PROFIT_TRIGGER_SD}σ, limit "
                         f"{TAKE_PROFIT_LIMIT_SD}σ, max 1-hour move {TAKE_PROFIT_MAX_STEP_SD}σ, every "
                         f"{TAKE_PROFIT_CHECK_SECONDS // 60} min")
     while True:
-        now = datetime.now(_TP_ROME)
+        now = datetime.now(_TP_TZ)
         window_open = _tp_window_open(now)
         with lock:
             n_held = sum(1 for p in positions_by_ticker.values() if p.get("shares"))
         if window_open != _tp_status["windowOpen"]:
-            _tp_event("window", "Trading window OPEN (16:00-22:00 Europe/Rome) -- checking positions"
-                      if window_open else "Trading window CLOSED -- idle until the next weekday 16:00 Europe/Rome")
+            _tp_event("window", "Trading window OPEN (10:00-16:00 America/New_York) -- checking positions"
+                      if window_open else "Trading window CLOSED -- idle until the next weekday 10:00 America/New_York")
         try:
             result = await _tp_check(cash)
             if window_open:
@@ -2776,12 +2801,15 @@ def _prune_and_write_news():
 # reqNewsArticle (article body) shares the same undocumented per-account
 # news pacing IB doesn't publish a limit for (see IBApp.
 # get_news_headlines_async's own docstring on reqHistoricalNews) -- own
-# independent sliding-window budget here, same conservative
-# 55-requests-per-10-minutes assumption in the absence of documented
-# guidance otherwise, separate from get_news_headlines_async's own budget
-# (a different IB request kind, no evidence they share one account-wide
-# bucket).
-_ARTICLE_BODY_MAX_REQUESTS_PER_10MIN = 55
+# independent sliding-window budget here, separate from
+# get_news_headlines_async's own budget (a different IB request kind, no
+# evidence they share one account-wide bucket).
+# 55->30 (explicit instruction, 2026-11-09): 55 was still hitting the
+# sliding-window cap repeatedly in practice (seen live logging back-to-back
+# "sleeping 2s"/"sleeping 15s" waits), i.e. the real undocumented limit
+# bites sooner than that conservative-sounding number assumed -- 30 gives
+# more headroom before the window fills up.
+_ARTICLE_BODY_MAX_REQUESTS_PER_10MIN = 30
 _article_body_request_times = deque()
 
 
@@ -3991,19 +4019,15 @@ def _to_float(v):
 # over 3 days while every continuation entry made ~1.4-3.4%. This is the
 # continuation read, deliberately different from scoring.py's own
 # momentum_rank sweet-spot curve for the composite score.
-# _REC_REVENUE_GROWTH_THRESHOLD's LONG-side use (_passes_long_gates'
-# "sufficientGrowthForLong") is still stale -- the frontend replaced that
-# specific gate with a sim-return gate; this Python mirror only affects
-# streaming-subscription priority, not the recommendations themselves, so
-# it hasn't been re-plumbed. Its SHORT-side use below is NOT stale,
-# though -- explicit instruction, reinstated as a real gate on both sides
-# (frontend AND this mirror) after a biggest-losers analysis of the
-# backtest showed several of the worst short losses (AVAV +140% revenue
-# growth, PANW +24.8%, DOCN +24.5%, S +20.6%) were genuine growth stories
-# a valuation-based short thesis got run over by, not crowding or
-# earnings surprises. Must match RecommendationsView.tsx's own
-# SHORT_GROWTH_CEILING/growthBlocksShortEntry -- same 10% threshold,
-# same AND-across-trailing-and-forward-growth shape.
+# The never-short-high-growth gate (was _REC_REVENUE_GROWTH_THRESHOLD,
+# 10%) is gone now too -- explicit instruction, 2026-11-14, after
+# modules/backtest.py's own removal (2026-11-04) found the blocked
+# population had a POSITIVE forward return (same shape of finding as
+# sim_return's removal). Its LONG-side use had already gone stale earlier
+# (explicit instruction, 2026-10-26): _passes_long_gates used to apply it
+# as "sufficientGrowthForLong," but the frontend replaced that specific
+# gate with simReturnOkForLong a while back, so _passes_long_gates checks
+# simReturn < 0 instead, matching the frontend exactly.
 #
 # meanReversionOkForLong/meanReversionOkForShort (the _REC_MEAN_REVERSION_*
 # checks below) were removed here too, catching this file up with the
@@ -4033,12 +4057,22 @@ _REC_REVENUE_GROWTH_THRESHOLD = 0.1
 # CRWD (-13.8% Strong Sell) both turned out to be clean earnings-day gaps
 # with no visible pre-earnings setup: neither the momentum/mean-reversion
 # gates nor a price-run-up check could have caught either one, so the only
-# generalizable defense is not holding a binary event at all. 7 days --
-# explicit instruction, "exclude all the stocks reporting during the week
-# in object." Matches RecommendationsView.tsx's own EARNINGS_BLOCK_DAYS and
-# modules/backtest.py's own earnings-block window (that week's entry-to-
-# exit span, also 7 days).
-_REC_EARNINGS_BLOCK_DAYS = 7
+# generalizable defense is not holding a binary event at all. Matches
+# RecommendationsView.tsx's own EARNINGS_BLOCK_DAYS/EARNINGS_BLOCK_DAYS_BACK
+# and modules/portfolio_optimizer.py's own pair.
+#
+# _REC_EARNINGS_BLOCK_DAYS_BACK added, explicit instruction 2026-11-12
+# (CDNL: -60% the session after reporting, while the cached screen row --
+# not yet refreshed past the report -- still showed pre-earnings
+# fundamentals and a Strong Buy): earningsTimestampStart is yfinance's
+# NEXT scheduled report date, which only advances once the provider
+# refreshes it, so right after the report actually happens but before
+# that refresh, the field reads as a date now in the PAST (days_away < 0)
+# instead of disappearing -- exactly the gap this backward check closes.
+# 5/2 days -- explicit instruction, narrowed from the old forward-only 7
+# ("exclude all the stocks reporting during the week in object").
+_REC_EARNINGS_BLOCK_DAYS = 5
+_REC_EARNINGS_BLOCK_DAYS_BACK = 2
 # Must match RecommendationsView.tsx's own VOL_GATE_MIN_ANNUALIZED/
 # lowVolBlocksEntry -- a stock whose trailing 1-month annualized price
 # volatility (modules/derive.py's reconcile_price_volatility) is under
@@ -4062,18 +4096,25 @@ def _rec_low_vol_blocks(row):
 _REC_DAILY_MOVE_GATE_SD = 1.0
 
 
-# Trend entry filter -- must match RecommendationsView.tsx's trendBlocks /
-# modules/backtest.py's _trend_blocks: no new long at trend < 20, no new
-# short at trend > 80 (derive.reconcile_trend; filter only, not scored).
-_REC_TREND_NO_BUY = 20
-_REC_TREND_NO_SELL = 80
-
-
+# Trend entry filter REMOVED as a gate, explicit instruction 2026-11-13 --
+# same removal as RecommendationsView.tsx's trendBlocks (12-week backtest:
+# the blocked population returned as well or better than what was actually
+# traded instead). Kept as a function (always False) so every call site
+# below stays unchanged, same pattern as this file's other retired gates.
 def _rec_trend_blocks(row, side):
-    t = _to_float(row.get("trend"))
-    if t is None:
-        return False
-    return t < _REC_TREND_NO_BUY if side == "long" else t > _REC_TREND_NO_SELL
+    return False
+
+
+# Absolute short-side run-up guard REMOVED, explicit instruction
+# 2026-11-14 -- added 2026-10-29 after SGRY/VSAT both ran up hard in
+# absolute terms while `trend`'s own cross-sectional percentile stayed
+# mid-pack, but subsequent backtesting (n=36 blocked) showed no real edge
+# over actually taking the short. Same removal in RecommendationsView.tsx's
+# shortRunUpBlocksEntry and modules/backtest.py's/portfolio_optimizer.py's
+# own copies. Kept as a function (always False) so every call site below
+# stays unchanged, same pattern as this file's other retired gates.
+def _rec_short_run_up_blocks(row):
+    return False
 
 
 def _rec_daily_move_blocks(row, side):
@@ -4088,28 +4129,97 @@ def _rec_earnings_blocks(row):
     if ts is None:
         return False
     days_away = (ts - time.time()) / 86400.0
-    return 0 <= days_away <= _REC_EARNINGS_BLOCK_DAYS
+    return -_REC_EARNINGS_BLOCK_DAYS_BACK <= days_away <= _REC_EARNINGS_BLOCK_DAYS
+
+
+# Reliable-beater-into-earnings guard, short side only -- must match
+# modules/backtest.py's _reliable_beater_blocks / modules/portfolio_
+# optimizer.py's _reliable_beater_blocks_entry / RecommendationsView.tsx's
+# reliableBeaterBlocksEntry. Explicit instruction, 2026-10-29, after this
+# week's worst short losers (VSAT, TXG, AEHR, AOSL, MRCY, PTCT among
+# others) mostly shared a strong earnings-beat track record with a report
+# due soon -- a binary risk gate, not a score nudge, since a strong
+# bearish signal elsewhere can (and did) drown out a small weight penalty.
+_REC_RELIABLE_BEATER_SURPRISE_MIN = 0.05
+_REC_RELIABLE_BEATER_WINDOW_BDAYS = 10
+
+
+def _rec_reliable_beater_blocks(row):
+    avg = _to_float(row.get("earningsSurpriseAvg"))
+    ts = _to_float(row.get("earningsTimestampStart"))
+    if avg is None or ts is None or avg <= _REC_RELIABLE_BEATER_SURPRISE_MIN:
+        return False
+    days_away = (ts - time.time()) / 86400.0
+    return 0 <= days_away <= _REC_RELIABLE_BEATER_WINDOW_BDAYS * 7 / 5
+
+
+def _gate_block_reasons(row, side):
+    """Every Recommendations-gate check that actually fails for this row on
+    this side, as short human-readable strings -- explicit instruction,
+    2026-10-26: the entry-scan feed used to report a blocked candidate as
+    "trend / earnings / sim return / low vol" regardless of which of those
+    four actually tripped, which just restates the whole gate set rather
+    than the real reason. _passes_long_gates/_passes_short_gates themselves
+    stay bool short-circuits (used elsewhere for pass/fail only); this is
+    a separate, non-short-circuiting pass over the same checks, used only
+    to build the entry-scan's log message."""
+    reasons = []
+    if _rec_daily_move_blocks(row, side):
+        z = _to_float(row.get("dailyMoveZ"))
+        reasons.append(f"daily move {z:+.2f}sd" if z is not None else "daily move")
+    trend = _to_float(row.get("trend"))
+    if _rec_trend_blocks(row, side):
+        reasons.append(f"trend {trend:.1f}" if trend is not None else "trend")
+    if side == "short" and _rec_short_run_up_blocks(row):
+        r10 = _to_float(row.get("trendR10"))
+        reasons.append(f"run-up {r10:+.1%}" if r10 is not None else "run-up")
+    if side == "short" and _rec_reliable_beater_blocks(row):
+        avg = _to_float(row.get("earningsSurpriseAvg"))
+        reasons.append(f"reliable beater {avg:+.1%}" if avg is not None else "reliable beater")
+    if _rec_earnings_blocks(row):
+        ts = _to_float(row.get("earningsTimestampStart"))
+        days_away = (ts - time.time()) / 86400.0 if ts is not None else None
+        if days_away is None:
+            reasons.append("earnings")
+        elif days_away < 0:
+            reasons.append(f"reported {-days_away:.1f}d ago")
+        else:
+            reasons.append(f"earnings in {days_away:.1f}d")
+    if side == "long":
+        sim_return = _to_float(row.get("simReturn"))
+        if sim_return is not None and sim_return < 0:
+            reasons.append(f"simReturn {sim_return:+.1%}")
+    # Never-short-high-growth check REMOVED, explicit instruction
+    # 2026-11-14 -- see _passes_short_gates' own comment.
+    if _rec_low_vol_blocks(row):
+        vol = _to_float(row.get("priceVolAnnualized"))
+        reasons.append(f"vol {vol:.1%}" if vol is not None else "low vol")
+    return reasons
 
 
 def _passes_long_gates(row):
-    """Mirrors RecommendationsView.tsx's eligibleToBuy +
-    sufficientGrowthForLong + lowVolBlocksEntry -- the exact set of checks
-    a Strong Buy candidate must clear to appear in the Long list (the
-    entry-side EPS-trend gate and meanReversionOkForLong are both removed
-    -- see the crowded-short/mean-reversion removal notes above). See
-    _priority_tickers' own docstring for why this needed replicating in
-    Python at all: without it, this file has no way to tell "will actually
-    show up on the Recommendations page" apart from "is RATED_FOR_EXTRAS,"
-    and the Long/Short lists are a much smaller, gated subset of that. No
-    momentum gate (removed, see the _REC_* comment above)."""
+    """Mirrors RecommendationsView.tsx's eligibleToBuy + simReturnOkForLong +
+    lowVolBlocksEntry -- the exact set of checks a Strong Buy candidate must
+    clear to appear in the Long list (the entry-side EPS-trend gate and
+    meanReversionOkForLong are both removed -- see the crowded-short/mean-
+    reversion removal notes above). The revenueGrowth floor this used to
+    apply on the long side is gone too (explicit instruction, 2026-10-26):
+    the frontend replaced it with simReturnOkForLong a while back and this
+    Python mirror had drifted stale, still gating real entries on a check
+    the live page no longer applies. See _priority_tickers' own docstring
+    for why this needed replicating in Python at all: without it, this file
+    has no way to tell "will actually show up on the Recommendations page"
+    apart from "is RATED_FOR_EXTRAS," and the Long/Short lists are a much
+    smaller, gated subset of that. No momentum gate (removed, see the
+    _REC_* comment above)."""
     if _rec_daily_move_blocks(row, "long"):
         return False
     if _rec_trend_blocks(row, "long"):
         return False
     if _rec_earnings_blocks(row):
         return False
-    growth = _to_float(row.get("revenueGrowth"))
-    if growth is not None and growth < _REC_REVENUE_GROWTH_THRESHOLD:
+    sim_return = _to_float(row.get("simReturn"))
+    if sim_return is not None and sim_return < 0:
         return False
     if _rec_low_vol_blocks(row):
         return False
@@ -4118,24 +4228,30 @@ def _passes_long_gates(row):
 
 def _passes_short_gates(row):
     """Mirrors RecommendationsView.tsx's Short pool gates -- daily move,
-    trend, earnings, lowVolBlocksEntry, and the page's shortGrowthBlocksEntry: BOTH
-    trailing and expected revenue growth above 10% blocks the short here
-    too (only ONE above 10% still shows on the page as a warning; the
-    backtest and modules/portfolio_optimizer.py use the same both-above rule). meanReversionOkForShort, the old crowded-short INFORMATIONAL
-    threshold, the later short-interest hard cap, and the EPS-trend gate
-    are all removed (see _passes_long_gates' own comment and the
-    mean-reversion/short-interest removal notes above). No momentum gate
-    (removed, same as _passes_long_gates)."""
+    trend, earnings, lowVolBlocksEntry. meanReversionOkForShort, the old
+    crowded-short INFORMATIONAL threshold, the later short-interest hard
+    cap, and the EPS-trend gate are all removed (see _passes_long_gates'
+    own comment and the mean-reversion/short-interest removal notes
+    above). No momentum gate (removed, same as _passes_long_gates).
+
+    Never-short-high-growth (both trailing and expected revenue growth
+    above 10%) REMOVED as a gate, explicit instruction 2026-11-14 --
+    modules/backtest.py already dropped this gate from the backtest
+    itself on 2026-11-04 after testing showed the blocked population had
+    a POSITIVE forward return. Same removal in RecommendationsView.tsx's
+    shortGrowthBlocksEntry and modules/portfolio_optimizer.py's own copy.
+    The warning-only "⚠ >10%" tag on the page's Revenue growth line is
+    unchanged -- still fires on one or both legs above 10%, just never
+    blocks the entry."""
     if _rec_daily_move_blocks(row, "short"):
         return False
     if _rec_trend_blocks(row, "short"):
         return False
-    if _rec_earnings_blocks(row):
+    if _rec_short_run_up_blocks(row):
         return False
-    growth = _to_float(row.get("revenueGrowth"))
-    expected_growth = _to_float(row.get("eulerRevGrowth1y"))
-    if (growth is not None and expected_growth is not None
-            and growth > _REC_REVENUE_GROWTH_THRESHOLD and expected_growth > _REC_REVENUE_GROWTH_THRESHOLD):
+    if _rec_reliable_beater_blocks(row):
+        return False
+    if _rec_earnings_blocks(row):
         return False
     if _rec_low_vol_blocks(row):
         return False
@@ -4587,6 +4703,12 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_run_status()
         elif parsed.path == "/api/take-profit/log":
             self._send_json(take_profit_log_snapshot(full="full" in parse_qs(parsed.query)))
+        elif parsed.path == "/api/symbols":
+            self._handle_symbols()
+        elif parsed.path == "/api/sectors":
+            self._handle_sectors()
+        elif parsed.path == "/api/score-history":
+            self._handle_score_history(parse_qs(parsed.query))
         else:
             self.send_response(404)
             self.end_headers()
@@ -4620,9 +4742,201 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_dedupe_news()
         elif parsed.path == "/api/admin/refresh-news-now":
             self._handle_refresh_news_now()
+        elif parsed.path == "/api/admin/toggle-symbol":
+            self._handle_toggle_symbol()
+        elif parsed.path == "/api/admin/add-symbol":
+            self._handle_add_symbol()
+        elif parsed.path == "/api/admin/set-sector":
+            self._handle_set_sector()
         else:
             self.send_response(404)
             self.end_headers()
+
+    def _handle_symbols(self):
+        """GET /api/symbols -- the full contents of SYMBOLS_FILE (every
+        entry, active and inactive alike), for the Assets tab's table.
+        Re-read from disk each call, same as main.py's own load_tickers/
+        load_sectors -- no in-memory cache to invalidate."""
+        rows = _tp_read_json(SYMBOLS_FILE)
+        self._send_json({"symbols": rows if isinstance(rows, list) else []})
+
+    def _handle_sectors(self):
+        """GET /api/sectors -- the fixed list of granular industry values
+        this app recognizes (modules.sector_groups.EXACT's own keys, the
+        same Yahoo-Finance-style taxonomy main.apply_sector_overrides/
+        derive.py's `industry` lookup already use), sorted, for the Asset
+        page's sector-edit dropdown. Static -- not re-derived from any
+        ticker's live data -- so every option in the dropdown is one
+        get_sector_group already has a coarse-sector mapping for."""
+        self._send_json({"sectors": sorted(SECTOR_GROUP_EXACT.keys())})
+
+    def _handle_set_sector(self):
+        """POST /api/admin/set-sector -- {"symbol": "TSLA", "sector":
+        "Software - Infrastructure"} (single-industry shorthand) OR
+        {"symbol": "AMZN", "sectors": [{"industry": "Internet Retail",
+        "weight": 0.5}, {"industry": "Software - Infrastructure",
+        "weight": 0.5}]} (explicit multi-industry split) writes a curated
+        override into SYMBOLS_FILE's "sectors" field for that ticker, the
+        same field main.load_sectors/apply_sector_overrides read to
+        override yfinance's live `industry` lookup for every downstream
+        consumer (scoring, the weighted sectorRelStrength blend -- see
+        derive.reconcile_sector_relative_strength -- the Screener/
+        Recommendations sector column). Takes effect the next time
+        main.py rebuilds sorted_screen.csv -- this just edits the input,
+        same "write now, picked up on next recalc" contract as
+        _handle_toggle_symbol's own active/inactive flip.
+
+        Every entry's "industry" must be one of /api/sectors' own list;
+        weights must be positive and sum to 1.0 (within float tolerance).
+        An empty "sector" string and no "sectors" list clears the
+        override, falling back to live yfinance data again. The single-
+        industry `sector` shorthand exists because the current Asset-page
+        UI is still a single <select> -- `sectors` is the multi-industry
+        path a future multi-select editor would call directly."""
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length)) if length else {}
+        except (ValueError, json.JSONDecodeError):
+            self.send_response(400)
+            self.end_headers()
+            return
+        symbol = (body.get("symbol") or "").strip().upper()
+        if not symbol:
+            self._send_json({"error": "symbol is required"})
+            return
+        raw_sectors = body.get("sectors")
+        sector = (body.get("sector") or "").strip()
+        if raw_sectors:
+            entries = raw_sectors
+        elif sector:
+            entries = [{"industry": sector, "weight": 1.0}]
+        else:
+            entries = []
+        for e in entries:
+            if not isinstance(e, dict) or e.get("industry") not in SECTOR_GROUP_EXACT:
+                self._send_json({"error": f"Unrecognized sector: {e!r}"})
+                return
+            if not isinstance(e.get("weight"), (int, float)) or e["weight"] <= 0:
+                self._send_json({"error": f"Each sector entry needs a positive weight: {e!r}"})
+                return
+        weight_total = sum(e["weight"] for e in entries)
+        if entries and abs(weight_total - 1.0) > 1e-6:
+            self._send_json({"error": f"Sector weights must sum to 1.0, got {weight_total}"})
+            return
+        rows = _tp_read_json(SYMBOLS_FILE)
+        if not isinstance(rows, list):
+            self._send_json({"error": f"{SYMBOLS_FILE} is missing or not a list -- refusing to overwrite"})
+            return
+        entry = next((r for r in rows if (r.get("symbol") or "").strip().upper() == symbol), None)
+        if entry is None:
+            self._send_json({"error": f"{symbol} not found in {SYMBOLS_FILE}"})
+            return
+        if entries:
+            entry["sectors"] = entries
+        else:
+            entry.pop("sectors", None)
+        _tp_write_json(SYMBOLS_FILE, rows)
+        self._send_json({"symbol": symbol, "sectors": entry.get("sectors")})
+
+    def _handle_toggle_symbol(self):
+        """POST /api/admin/toggle-symbol -- {"symbol": "SGRY", "active": 0|1,
+        "inactiveReason": "..." (optional, only meaningful when active=0)}.
+        The ONLY writer of SYMBOLS_FILE besides hand-editing (see DATASETS'
+        own "hand-maintained input" note) -- added for the Assets tab's
+        per-row switch, explicit instruction 2026-10-29, after SGRY's
+        acquisition-driven deactivation turned out to be undiscoverable
+        from the UI (see symbols.json's own inactiveReason on that row).
+        active is kept as an int (0/1), NOT bool -- main.py's load_tickers/
+        load_sectors filter with `s.get("active") == 1`, which a JSON
+        true would silently fail to match. Atomic tmp+os.replace write
+        (_tp_write_json), same pattern as the take-profit state files --
+        this file is also read by main.py CLI runs that may be mid-flight
+        at the same time."""
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length)) if length else {}
+        except (ValueError, json.JSONDecodeError):
+            self.send_response(400)
+            self.end_headers()
+            return
+        symbol = (body.get("symbol") or "").strip().upper()
+        active = body.get("active")
+        if not symbol or active not in (0, 1):
+            self._send_json({"error": "symbol and active (0 or 1) are required"})
+            return
+        rows = _tp_read_json(SYMBOLS_FILE)
+        if not isinstance(rows, list):
+            self._send_json({"error": f"{SYMBOLS_FILE} is missing or not a list -- refusing to overwrite"})
+            return
+        entry = next((r for r in rows if (r.get("symbol") or "").strip().upper() == symbol), None)
+        if entry is None:
+            self._send_json({"error": f"{symbol} not found in {SYMBOLS_FILE}"})
+            return
+        entry["active"] = active
+        if active == 1:
+            entry.pop("inactiveReason", None)
+        else:
+            reason = (body.get("inactiveReason") or "").strip()
+            if reason:
+                entry["inactiveReason"] = reason
+        _tp_write_json(SYMBOLS_FILE, rows)
+        self._send_json({"symbol": symbol, "active": active, "inactiveReason": entry.get("inactiveReason")})
+
+    def _handle_add_symbol(self):
+        """POST /api/admin/add-symbol -- {"symbol": "ABCD", "type"?,
+        "currency"?, "market"?, "country"?} appends a brand-new row to
+        SYMBOLS_FILE for the Assets tab's "Add asset" form (explicit
+        instruction, 2026-11-03), the write-side twin of _handle_symbols'
+        GET and _handle_toggle_symbol's existing active/inactive switch --
+        same atomic tmp+os.replace write (_tp_write_json), same "re-read
+        from disk, don't trust an in-memory copy" discipline as every
+        other SYMBOLS_FILE handler here.
+
+        type/currency/market/country default to the SAME values every
+        existing US-equity row in symbols.json already has (STOCK/USD/
+        SMART/US) -- this form is for adding an ordinary US stock to the
+        universe, not a general IB contract editor; a row needing
+        anything else (a different currency, an options/futures contract
+        type) can still be hand-edited afterward, same as any other
+        symbols.json field this project doesn't have a dedicated UI for
+        (sector, inactiveReason's own wording, etc.).
+
+        New row starts active=1 and with no `sector` -- that field is
+        only ever filled in by main.py's own derive.reconcile_sector pass
+        (from yfinance's `industry`) the next time this ticker is
+        downloaded, same as every other symbols.json row; faking one here
+        would just be wrong until a real recalc overwrites it anyway.
+        Refuses a symbol that's already in the file (case-insensitive) --
+        toggle it active instead of adding a duplicate row."""
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length)) if length else {}
+        except (ValueError, json.JSONDecodeError):
+            self.send_response(400)
+            self.end_headers()
+            return
+        symbol = (body.get("symbol") or "").strip().upper()
+        if not symbol:
+            self._send_json({"error": "symbol is required"})
+            return
+        rows = _tp_read_json(SYMBOLS_FILE)
+        if not isinstance(rows, list):
+            self._send_json({"error": f"{SYMBOLS_FILE} is missing or not a list -- refusing to overwrite"})
+            return
+        if any((r.get("symbol") or "").strip().upper() == symbol for r in rows):
+            self._send_json({"error": f"{symbol} is already in {SYMBOLS_FILE} -- toggle it active instead of adding a duplicate"})
+            return
+        entry = {
+            "symbol": symbol,
+            "type": (body.get("type") or "STOCK").strip().upper(),
+            "currency": (body.get("currency") or "USD").strip().upper(),
+            "market": (body.get("market") or "SMART").strip().upper(),
+            "country": (body.get("country") or "US").strip().upper(),
+            "active": 1,
+        }
+        rows.append(entry)
+        _tp_write_json(SYMBOLS_FILE, rows)
+        self._send_json({"added": entry})
 
     def _handle_run_dataset(self):
         """POST /api/admin/run-dataset -- {"id": <a DATASETS entry's own
@@ -5125,24 +5439,51 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, json.JSONDecodeError):
             return {}
 
+    @staticmethod
+    def _read_backtest_factor_correlation():
+        """BACKTEST_FILE's own "factorCorrelation" (modules.backtest.
+        factor_rank_correlation), or None if missing -- same best-effort
+        convention as _read_backtest_factor_ic."""
+        try:
+            with open(BACKTEST_FILE) as f:
+                return json.load(f).get("factorCorrelation")
+        except (OSError, json.JSONDecodeError):
+            return None
+
     def _handle_scoring_formula(self):
         """GET /api/scoring-formula -> {"factors": [{"key", "label",
         "standardWeight", "financialsWeight", "utilitiesWeight",
-        "realEstateWeight", "growthWeight", "ic", "icObservations"}, ...]}
-        -- one row per scoring.FACTOR_WEIGHTS entry, in that dict's
-        insertion order (the Scoring tab renders it as-is, no client-side
-        sort). Weight columns read straight from scoring.FACTOR_WEIGHTS --
-        the exact dict score_rows itself sums over -- rather than hand-
-        copying the numbers into this file or the frontend, so the
-        formula columns the Scoring tab shows can never drift from what
-        actually gets computed into sorted_screen.csv's score column.
-        ic/icObservations come from BACKTEST_FILE's own "factorIC" (see
-        modules.backtest.factor_rank_ic) -- the Spearman rank IC between
-        that factor's rank and the ticker's ACTUAL forward return, pooled
-        across every archived weekly backtest snapshot; None (rendered as
-        "--" by the frontend) when the backtest hasn't accumulated enough
-        observations yet, e.g. a factor added after every snapshot on
-        disk was already archived."""
+        "realEstateWeight", "growthWeight", "ic", "icObservations",
+        "icByModel": {"Standard"/"Financials"/"Utilities"/"RealEstate"/
+        "Growth": {"ic", "icObservations"}}}, ...]} -- one row per
+        scoring.FACTOR_WEIGHTS entry, in that dict's insertion order (the
+        Scoring tab renders it as-is, no client-side sort). Weight columns
+        read straight from scoring.FACTOR_WEIGHTS -- the exact dict
+        score_rows itself sums over -- rather than hand-copying the
+        numbers into this file or the frontend, so the formula columns
+        the Scoring tab shows can never drift from what actually gets
+        computed into sorted_screen.csv's score column.
+
+        ic/icObservations is the TOTAL column: the Spearman rank IC
+        between that factor's rank and the ticker's ACTUAL forward
+        return, pooled across every archived weekly backtest snapshot
+        AND every one of the five scoring models. icByModel breaks that
+        same pooled set down per model instead (see
+        modules.backtest._scoring_model) -- a factor can read fine
+        overall while actually being dead (or much stronger) inside just
+        one sector's own weight column, which the total alone hides.
+        Both come from BACKTEST_FILE's own "factorIC" (see
+        modules.backtest.factor_rank_ic); None (rendered as "--" by the
+        frontend) when the backtest hasn't accumulated enough
+        observations yet, e.g. a factor/model combo added after every
+        snapshot on disk was already archived, or too thin a sector.
+
+        Also carries "correlation": {"factors", "labels", "matrix"} --
+        BACKTEST_FILE's own "factorCorrelation" (modules.backtest.
+        factor_rank_correlation), the pairwise Spearman correlation
+        between every two factors' own ranks (not vs. forward return --
+        factor vs. factor). None if the backtest hasn't been run since
+        this was added."""
         factor_ic = self._read_backtest_factor_ic()
         factors = [
             {
@@ -5155,10 +5496,67 @@ class Handler(BaseHTTPRequestHandler):
                 "growthWeight": growth,
                 "ic": (factor_ic.get(key) or {}).get("ic"),
                 "icObservations": (factor_ic.get(key) or {}).get("n"),
+                "icByModel": {
+                    model: {
+                        "ic": model_entry.get("ic"),
+                        "icObservations": model_entry.get("n"),
+                    }
+                    for model, model_entry in ((factor_ic.get(key) or {}).get("byModel") or {}).items()
+                },
             }
             for key, (label, standard, financials, utilities, real_estate, growth) in FACTOR_WEIGHTS.items()
         ]
-        self._send_json({"factors": factors})
+        correlation = self._read_backtest_factor_correlation()
+        if correlation:
+            correlation = {
+                "factors": correlation["factors"],
+                "labels": [FACTOR_WEIGHTS[k][0] if k in FACTOR_WEIGHTS else k for k in correlation["factors"]],
+                "matrix": correlation["matrix"],
+            }
+        self._send_json({"factors": factors, "correlation": correlation})
+
+    @staticmethod
+    def _read_score_history(ticker):
+        """[{"date": "YYYY-MM-DD", "scorePercentile"}, ...] for one ticker,
+        oldest first -- one entry per dated snapshot in HISTORY_DIR
+        (data/output/history/recommendations <YYYYMMDD>.json, see
+        main.snapshot_screen_history), reading each file's "candidates"
+        array for this ticker's own scorePercentile. A date where the
+        ticker isn't in that week's candidates (inactive, or not scored
+        that week) is just skipped, not a gap/null entry -- same
+        best-effort convention as every other per-ticker series on the
+        Asset page. Filenames carry a literal space (recommendations
+        <date>.json) except for one early snapshot that used an
+        underscore instead -- the digit-run regex handles both, but that
+        means filename sort order ISN'T date order (space 0x20 sorts
+        before underscore 0x5F, so that one early file would otherwise
+        land last) -- sort by the extracted date string itself instead."""
+        import re
+        dated = []
+        if not os.path.isdir(HISTORY_DIR):
+            return []
+        for name in os.listdir(HISTORY_DIR):
+            m = re.match(r"^recommendations[ _](\d{4})(\d{2})(\d{2})\.json$", name)
+            if not m:
+                continue
+            date_iso = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+            try:
+                with open(os.path.join(HISTORY_DIR, name)) as f:
+                    data = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                continue
+            row = next((c for c in data.get("candidates", []) if c.get("ticker") == ticker), None)
+            if row is not None and row.get("scorePercentile") is not None:
+                dated.append((date_iso, row["scorePercentile"]))
+        dated.sort(key=lambda t: t[0])
+        return [{"date": d, "scorePercentile": p} for d, p in dated]
+
+    def _handle_score_history(self, query):
+        ticker = (query.get("ticker") or [""])[0].strip().upper()
+        if not ticker:
+            self._send_json({"error": "missing ticker"})
+            return
+        self._send_json(self._read_score_history(ticker))
 
     def _handle_stream(self):
         self.send_response(200)

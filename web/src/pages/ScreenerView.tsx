@@ -292,8 +292,13 @@ const SCORE_FACTORS = [
   { label: 'Return on equity', weight: 3, note: 'high is better; negative ranked worst, not just low' },
   {
     label: 'Short interest',
-    weight: 8,
+    weight: 5,
     note: 'avg of high pct-of-float + high days-to-cover + high change-percent ranks (FINRA biweekly settlement) — contrarian: more shorted, and faster-growing short interest, scores better',
+  },
+  {
+    label: 'Short-sale volume ratio',
+    weight: 2,
+    note: 'Eulerpool daily FINRA short-volume tape, 10-day trailing average — contrarian, same direction as short interest above but a separate, faster-moving factor (split out 2026-10-31)',
   },
   {
     label: 'News + social + institutional sentiment',
@@ -744,13 +749,20 @@ export default function ScreenerView() {
   const instChangeRank = useMemo(() => (rawRows ? rankDescending(rawRows, 'instChange') : new Map<string, number>()), [rawRows])
   const insidersRank = useMemo(() => (rawRows ? rankDescending(rawRows, 'insiders') : new Map<string, number>()), [rawRows])
 
-  // Short Interest's subrank blends all FOUR ranks the same way main.py's
-  // short_interest_rank does — shortInt (pct of float), shortRatio
-  // (days-to-cover), shortChg (biweekly % change in short interest), and
-  // shortVol (Eulerpool's daily short-volume-tape average) are on
-  // incompatible scales, so the ranks are averaged, not the raw values. A
-  // ticker missing some of the four still gets a subrank from whichever
-  // it has; only missing all four yields no subrank at all.
+  // Short Interest's subrank blends TWO ranks the same way scoring.
+  // short_interest_rank does — shortInt (pct of float), shortChg
+  // (biweekly % change in short interest) are on incompatible scales, so
+  // the ranks are averaged, not the raw values. A ticker missing one of
+  // the two still gets a subrank from whichever it has; only missing both
+  // yields no subrank at all. shortRatio (days-to-cover) used to be a
+  // third leg averaged in here too, until it was split out into its own
+  // standalone, independently-weighted FACTOR_WEIGHTS["days_to_cover"]
+  // (explicit instruction, 2026-11-13, after its own rank-IC in isolation
+  // tested at ~0 -- see scoring.short_interest_rank's own docstring) --
+  // see shortRatioRank's own use in daysToCoverRank below instead. shortVol
+  // (Eulerpool's daily short-volume-tape average) was split out the same
+  // way earlier (explicit instruction, 2026-10-31) -- see shortVolRank's
+  // own use in shortVolumeRatioRank below instead.
   const shortPctRank = useMemo(() => (rawRows ? rankDescending(rawRows, 'shortInt') : new Map<string, number>()), [rawRows])
   const shortRatioRank = useMemo(
     () => (rawRows ? rankDescending(rawRows, 'shortRatio') : new Map<string, number>()),
@@ -767,19 +779,26 @@ export default function ScreenerView() {
   const shortIntRank = useMemo(() => {
     const map = new Map<string, number>()
     for (const r of rawRows || []) {
-      const parts = [
-        shortPctRank.get(r.t),
-        shortRatioRank.get(r.t),
-        shortChgRank.get(r.t),
-        shortVolRank.get(r.t),
-      ].filter((v): v is number => v !== undefined && v !== null)
+      const parts = [shortPctRank.get(r.t), shortChgRank.get(r.t)].filter(
+        (v): v is number => v !== undefined && v !== null
+      )
       if (parts.length === 0) continue
-      // Rounded to an integer rank -- averaging up to four 1-based ranks
+      // Rounded to an integer rank -- averaging up to two 1-based ranks
       // otherwise leaves a fraction the Subrank cell would show raw.
       map.set(r.t, Math.round(parts.reduce((s, v) => s + v, 0) / parts.length))
     }
     return map
-  }, [rawRows, shortPctRank, shortRatioRank, shortChgRank, shortVolRank])
+  }, [rawRows, shortPctRank, shortChgRank])
+
+  // Standalone days-to-cover rank, split out of shortIntRank above
+  // (explicit instruction, 2026-11-13) -- just shortRatioRank itself, no
+  // averaging needed since it's a single leg now.
+  const daysToCoverRank = shortRatioRank
+
+  // Standalone short-volume-ratio rank, split out of shortIntRank above
+  // (explicit instruction, 2026-10-31) -- just shortVolRank itself, no
+  // averaging needed since it's a single leg now.
+  const shortVolumeRatioRank = shortVolRank
 
   // Rank on forwardPE - trailingPE (more negative = better), same factor
   // main.py's score weights at 10%. Infinite or negative trailingPE (no real
@@ -825,6 +844,8 @@ export default function ScreenerView() {
       diffRank: diffRank.get(r.t) ?? null,
       liqRank: liqRank.get(r.t) ?? null,
       shortIntRank: shortIntRank.get(r.t) ?? null,
+      daysToCoverRank: daysToCoverRank.get(r.t) ?? null,
+      shortVolumeRatioRank: shortVolumeRatioRank.get(r.t) ?? null,
       sentRank: sentRank.get(r.t) ?? null,
       newsSentRank: newsSentRank.get(r.t) ?? null,
       instChangeRank: instChangeRank.get(r.t) ?? null,
@@ -849,6 +870,8 @@ export default function ScreenerView() {
     diffRank,
     liqRank,
     shortIntRank,
+    daysToCoverRank,
+    shortVolumeRatioRank,
     sentRank,
     newsSentRank,
     instChangeRank,

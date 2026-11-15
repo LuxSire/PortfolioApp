@@ -594,6 +594,8 @@ class IBApp:
 
         trades = {}
         for fill in fills:
+            if fill.contract.secType == "CASH":
+                continue  # FX conversion, not an equity trade -- keep out of realized P&L
             symbol = fill.contract.symbol
             ex = fill.execution
             signed_qty = ex.shares if ex.side == "BOT" else -ex.shares

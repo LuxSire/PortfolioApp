@@ -38,8 +38,10 @@ const POLL_MS = 30000
 // Only the 7 newest events (explicit instruction, was 3): a new event pushes the oldest one out.
 const SHOWN = 7
 
-// "2026-10-02T16:10:00+02:00" -> "02 Oct 16:10:00" (the server already stamps
-// events in Europe/Rome, the time zone the trading window is defined in).
+// "2026-10-02T16:10:00-04:00" -> "02 Oct 16:10:00" (the server already stamps
+// events in America/New_York, the time zone the trading window is defined
+// in -- anchored there, not a European zone, so it never drifts against
+// NYSE hours across either side's own DST switchover).
 function fmtTime(iso: string | null | undefined): string {
   if (!iso) return '—'
   const m = iso.match(/^\d{4}-(\d{2})-(\d{2})T(\d{2}:\d{2}:\d{2})/)
@@ -109,7 +111,7 @@ export default function TakeProfitLog() {
             <table>
               <thead>
                 <tr>
-                  <th className="col-left">Time (Rome)</th>
+                  <th className="col-left">Time (NY)</th>
                   <th className="col-left">Event</th>
                   <th className="col-left">Details</th>
                 </tr>

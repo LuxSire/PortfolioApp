@@ -42,6 +42,13 @@ export interface PricePoint {
   close: number
 }
 
+// One point of GET /api/score-history (ib_server.py), one entry per
+// dated snapshot in data/output/history/ this ticker appears in.
+export interface ScorePercentilePoint {
+  date: string
+  scorePercentile: number
+}
+
 // One bar of data/price_history_hourly.json or
 // data/price_history_daily_3mo.json (IB Gateway historical bars).
 export interface CandlePoint {

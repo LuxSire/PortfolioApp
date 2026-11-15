@@ -47,6 +47,16 @@ EXACT = {
     "Copper": "Basic Materials",
     "Credit Services": "Financial Services",
     "Department Stores": "Consumer Cyclical",
+    # Not a real yfinance/GICS industry string -- a synthetic bucket this
+    # app's own curated symbols.json "sectors" overrides can assign (see
+    # main.load_sectors/apply_sector_overrides), for a company whose
+    # valuation is driven by digital-asset exposure (a Bitcoin treasury,
+    # a crypto exchange) rather than any operating business a real
+    # yfinance industry string would describe (explicit instruction,
+    # 2026-11-14, after MSTR showed up during a sector-split scan still
+    # labeled "Software - Application" despite its software business
+    # being a small fraction of what actually moves the stock).
+    "Digital Currencies": "Technology",
     "Diagnostics & Research": "Healthcare",
     "Discount Stores": "Consumer Defensive",
     "Drug Manufacturers - General": "Healthcare",
@@ -202,3 +212,22 @@ def get_sector_group(industry):
         if keyword in lower:
             return group
     return DEFAULT_GROUP
+
+
+def get_sector_group_weighted(sectors):
+    """sectors: [{"industry": str, "weight": float}, ...] (main.py's
+    load_sectors/apply_sector_overrides own "sectors" field -- a ticker's
+    curated multi-industry split, e.g. AMZN's Internet Retail/Software -
+    Infrastructure blend) -> {broad_group: weight}, each entry's weight
+    rolled up through get_sector_group and summed when two entries land in
+    the same broad group (weights still sum to ~1.0 across the result).
+    A single-industry ticker (the common case -- one entry, weight 1.0)
+    collapses to the same single {group: 1.0} get_sector_group(industry)
+    would have given on its own, so callers that blend this (see
+    derive.reconcile_sector_relative_strength) don't need a separate
+    single-industry code path."""
+    weights = {}
+    for entry in sectors or []:
+        group = get_sector_group(entry.get("industry"))
+        weights[group] = weights.get(group, 0.0) + (entry.get("weight") or 0.0)
+    return weights

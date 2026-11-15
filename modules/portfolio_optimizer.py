@@ -19,9 +19,11 @@ ALGORITHM
 ---------
 1. PRE-FILTER
    Longs  : Strong Buy  AND simReturn > 0
-   Shorts : Strong Sell OR Sell AND simReturn < 0  (Sell added so the short pool is
+   Shorts : Strong Sell OR Sell  (Sell added so the short pool is
             deep enough to satisfy the net sector/industry limits, step 4b; the
             rating-strength signal below still ranks Strong Sell first)
+            No simReturn gate on shorts -- removed, explicit instruction
+            2026-11-09 (it shouldn't be there; the long side keeps its own).
    (simReturn = modules/simulations.py's risk-premium-haircut simulated-
    path price-vs-current return -- the same signal scoring.forecast_return_
    rank and RecommendationsView's own long/short gate use. Replaced
@@ -153,9 +155,6 @@ _HIST_YF_FILE = os.path.join("data", "yfinance", "price_history.json")
 # explicit instruction (2026-10-01): its effect on 2-5 day forward returns isn't established. Missing mr does NOT exclude a candidate. Keep in sync with
 # RecommendationsView.tsx and ib_server.py by hand.
 DAILY_MOVE_GATE_SD = 1.0
-SHORT_GROWTH_CEILING = 0.10
-TREND_NO_BUY = 20   # strict: no long at trend < 20
-TREND_NO_SELL = 80  # strict: no short at trend > 80
 MEAN_REVERSION_OVERBOUGHT = 80
 MEAN_REVERSION_OVERSOLD = 20
 
@@ -164,18 +163,50 @@ MEAN_REVERSION_OVERSOLD = 20
 # CRWD (-13.8% Strong Sell) both turned out to be clean earnings-day gaps
 # with no visible pre-earnings setup: neither the momentum/mean-reversion
 # gates nor a price-run-up check could have caught either one, so the only
-# generalizable defense is not holding a binary event at all. 7 days --
-# explicit instruction, "exclude all the stocks reporting during the week
-# in object." Matches RecommendationsView.tsx's/ib_server.py's own
-# EARNINGS_BLOCK_DAYS.
-EARNINGS_BLOCK_DAYS = 7
+# generalizable defense is not holding a binary event at all. Matches
+# RecommendationsView.tsx's/ib_server.py's own EARNINGS_BLOCK_DAYS/
+# EARNINGS_BLOCK_DAYS_BACK.
+#
+# EARNINGS_BLOCK_DAYS_BACK added, explicit instruction 2026-11-12 (CDNL:
+# -60% the session after reporting, while the cached screen row -- not
+# yet refreshed past the report -- still showed pre-earnings fundamentals
+# and a Strong Buy): earningsTimestampStart is yfinance's NEXT scheduled
+# report date, which only advances once the provider refreshes it, so for
+# a window after the report actually happens but before that refresh,
+# the field reads as a date now in the PAST (days_away < 0) rather than
+# disappearing -- exactly the gap this backward check closes. 5/2 days --
+# explicit instruction, narrowed from the old forward-only 7 ("exclude all
+# the stocks reporting during the week in object").
+EARNINGS_BLOCK_DAYS = 5
+EARNINGS_BLOCK_DAYS_BACK = 2
 
 
 def _earnings_blocks_entry(earnings_ts):
     if earnings_ts is None:
         return False
     days_away = (earnings_ts - datetime.datetime.now(datetime.timezone.utc).timestamp()) / 86400.0
-    return 0 <= days_away <= EARNINGS_BLOCK_DAYS
+    return -EARNINGS_BLOCK_DAYS_BACK <= days_away <= EARNINGS_BLOCK_DAYS
+
+
+# Reliable-beater-into-earnings guard, short side only -- same rule as
+# modules/backtest.py's _reliable_beater_blocks / ib_server.py's
+# _rec_reliable_beater_blocks / RecommendationsView.tsx's
+# reliableBeaterBlocksEntry. Explicit instruction, 2026-10-29, after this
+# week's worst short losers (VSAT, TXG, AEHR, AOSL, MRCY, PTCT among
+# others) mostly shared a strong earnings-beat track record with a report
+# due soon -- a binary risk gate, not a score nudge, since a strong
+# bearish signal elsewhere can (and did) drown out a small weight penalty.
+RELIABLE_BEATER_SURPRISE_MIN = 0.05
+RELIABLE_BEATER_WINDOW_BDAYS = 10
+
+
+def _reliable_beater_blocks_entry(earnings_surprise_avg, earnings_ts):
+    if earnings_surprise_avg is None or earnings_ts is None or earnings_surprise_avg <= RELIABLE_BEATER_SURPRISE_MIN:
+        return False
+    days_away = (earnings_ts - datetime.datetime.now(datetime.timezone.utc).timestamp()) / 86400.0
+    # ~10 business days ~= 14 calendar days (same calendar approximation
+    # EARNINGS_BLOCK_DAYS' own 7 uses for "the week in object").
+    return 0 <= days_away <= RELIABLE_BEATER_WINDOW_BDAYS * 7 / 5
 
 # The crowded-short hard gate (a name already shorted by more than 10% of
 # float excluded from the Short pool) was removed -- backtesting showed it
@@ -280,6 +311,8 @@ def _load_screener_signals():
     screen_move_z: dict[str, float | None] = {}
     screen_growth: dict[str, tuple[float | None, float | None]] = {}
     screen_trend: dict[str, float | None] = {}
+    screen_trend_r10: dict[str, float | None] = {}
+    screen_surprise: dict[str, float | None] = {}
     if os.path.exists(_SCREENER_CSV):
         with open(_SCREENER_CSV, newline="") as f:
             reader = csv.DictReader(f)
@@ -296,6 +329,8 @@ def _load_screener_signals():
                 screen_move_z[t] = _fn("dailyMoveZ")
                 screen_growth[t] = (_fn("revenueGrowth"), _fn("eulerRevGrowth1y"))
                 screen_trend[t] = _fn("trend")
+                screen_trend_r10[t] = _fn("trendR10")
+                screen_surprise[t] = _fn("earningsSurpriseAvg")
     tickers = list(screen_mom.keys())
 
     social: dict[str, float | None] = {}
@@ -344,6 +379,8 @@ def _load_screener_signals():
             "earningsTs": screen_earn.get(t),
             "dailyMoveZ": screen_move_z.get(t),
             "trend": screen_trend.get(t),
+            "trendR10": screen_trend_r10.get(t),
+            "earningsSurpriseAvg": screen_surprise.get(t),
             "revenueGrowth": screen_growth.get(t, (None, None))[0],
             "eulerRevGrowth1y": screen_growth.get(t, (None, None))[1],
             "sent":       sent_scaled[i],
@@ -806,7 +843,8 @@ def build_target_portfolio(rec_file, sim_file, exclude_groups=None):
 
     def _build_pool(side):
         ratings = LONG_RATINGS if side == "Long" else SHORT_RATINGS
-        direction = (lambda fr: fr > 0) if side == "Long" else (lambda fr: fr < 0)
+        # Explicit instruction, 2026-11-09: no simReturn gate on shorts --
+        # removed (fr < 0) entirely. Long side keeps its own gate below.
         raw = []
         for ticker, rec in rec_by_ticker.items():
             if rec.get("rating") not in ratings:
@@ -815,7 +853,9 @@ def build_target_portfolio(rec_file, sim_file, exclude_groups=None):
             if not sim:
                 continue
             fr = sim.get("simReturn")
-            if fr is None or not direction(fr):
+            if fr is None:
+                continue
+            if side == "Long" and not fr > 0:
                 continue
             c = _make_candidate(ticker, side)
             if not c:
@@ -833,18 +873,27 @@ def build_target_portfolio(rec_file, sim_file, exclude_groups=None):
             mz = c.get("dailyMoveZ")
             if mz is not None and (mz > DAILY_MOVE_GATE_SD if side == "Long" else mz < -DAILY_MOVE_GATE_SD):
                 continue
-            # Never short high revenue growth -- explicit instruction: trailing
-            # AND expected (Eulerpool) revenue growth BOTH above SHORT_GROWTH_CEILING
-            # excludes a Short, same rule as modules/backtest.py's
-            # _growth_blocks_short.
-            # Trend entry filter -- same rule as RecommendationsView.tsx's
-            # trendBlocks: don't buy weak stocks, don't sell strong ones.
-            tr = c.get("trend")
-            if tr is not None and (tr < TREND_NO_BUY if side == "Long" else tr > TREND_NO_SELL):
+            # Trend entry filter REMOVED, explicit instruction 2026-11-13 --
+            # same removal as RecommendationsView.tsx's trendBlocks (see its
+            # own comment for the backtest numbers: the blocked population
+            # returned as well or better than what was actually traded).
+            # Absolute short-side run-up guard REMOVED, explicit
+            # instruction 2026-11-14 -- added 2026-10-29 after SGRY/VSAT
+            # both ran up hard in absolute terms while `trend`'s own
+            # cross-sectional percentile stayed mid-pack, but subsequent
+            # backtesting (n=36 blocked) showed no real edge over actually
+            # taking the short. Same removal in RecommendationsView.tsx's
+            # shortRunUpBlocksEntry, modules/backtest.py's
+            # _short_run_up_blocks, and ib_server.py's
+            # _rec_short_run_up_blocks.
+            if side == "Short" and _reliable_beater_blocks_entry(c.get("earningsSurpriseAvg"), c.get("earningsTs")):
                 continue
-            if side == "Short" and all(g is not None and g > SHORT_GROWTH_CEILING
-                                       for g in (c.get("revenueGrowth"), c.get("eulerRevGrowth1y"))):
-                continue
+            # Never-short-high-growth gate REMOVED, explicit instruction
+            # 2026-11-14 -- same removal as RecommendationsView.tsx's
+            # shortGrowthBlocksEntry (modules/backtest.py already dropped
+            # this gate from the backtest itself on 2026-11-04 after
+            # testing showed the blocked population had a POSITIVE forward
+            # return).
             mr = c.get("mr")
             if side == "Long":
                 if mr is not None and mr >= MEAN_REVERSION_OVERBOUGHT:

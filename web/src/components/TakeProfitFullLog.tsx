@@ -104,7 +104,7 @@ export default function TakeProfitFullLog() {
             <table>
               <thead>
                 <tr>
-                  <th className="col-left">Time (Rome)</th>
+                  <th className="col-left">Time (NY)</th>
                   <th className="col-left">Event</th>
                   <th className="col-left">Details</th>
                 </tr>

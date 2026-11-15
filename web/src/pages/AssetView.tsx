@@ -2,13 +2,25 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { belowOneClass, inversePctThresholdClass, meanReversionClass, momentumClass, rangeClass, targetClass } from '../colorRules'
 import { parseCSV } from '../csv'
 import { earningsUrgencyClass, fmtEarningsDate, useNowTick } from '../earnings'
-import { IB_NEWS_ARTICLE_URL, IB_NEWS_URL } from '../ibStream'
-import type { AssetInfo, CandlePoint, Holder, MonteCarloResult, NewsArticle, PricePoint } from '../interfaces/IAssetView'
+import { IB_NEWS_ARTICLE_URL, IB_NEWS_URL, IB_SCORE_HISTORY_URL, IB_SECTORS_URL, IB_SET_SECTOR_URL, IB_SYMBOLS_URL } from '../ibStream'
+import type { AssetInfo, CandlePoint, Holder, MonteCarloResult, NewsArticle, PricePoint, ScorePercentilePoint } from '../interfaces/IAssetView'
 import { SENTIMENT_LABEL, fmtNewsTime, importanceStars, importanceTitle, sentimentClass } from '../news'
-import { computeShortInterestRanks, IMPLIED_PE_MIN_EPS_FRACTION, ratingClass, toNum } from '../screenerFactors'
+import { computeShortInterestRanks, computeShortVolumeRatioRank, IMPLIED_PE_MIN_EPS_FRACTION, ratingClass, toNum } from '../screenerFactors'
+import { getSectorGroup } from '../sectorGroups'
 import CandlestickChart from '../components/CandlestickChart'
 import PriceChart from '../components/PriceChart'
+import ScorePercentileChart from '../components/ScorePercentileChart'
 import SimPriceRangeChart from '../components/SimPriceRangeChart'
+
+// symbols.json's curated weighted industry split (main.load_sectors/
+// apply_sector_overrides, ib_server.py's set-sector endpoint) -- weights
+// sum to 1.0; a single-industry ticker is just a one-element list. Kept in
+// sync with AssetsView.tsx's own identical interface (no shared types
+// module between the two pages for a 2-field shape this small).
+interface SectorEntry {
+  industry: string
+  weight: number
+}
 
 // Fields already surfaced in one of the curated cards above — kept out of
 // the raw field dump at the bottom so nothing shows twice.
@@ -438,6 +450,68 @@ export default function AssetView({ ticker }: { ticker: string }) {
   const now = useNowTick()
   const [tab, setTab] = useState<'overview' | 'holders' | 'news' | 'properties'>('overview')
 
+  // The fixed industry list for the sector-edit dropdown (GET /api/sectors,
+  // ib_server.py -- modules.sector_groups.EXACT's own keys) -- fetched once,
+  // not per-ticker.
+  const [sectorOptions, setSectorOptions] = useState<string[]>([])
+  useEffect(() => {
+    let cancelled = false
+    fetch(IB_SECTORS_URL)
+      .then((r) => (r.ok ? r.json() : { sectors: [] }))
+      .then((d) => {
+        if (!cancelled) setSectorOptions(Array.isArray(d.sectors) ? d.sectors : [])
+      })
+      .catch(() => {
+        if (!cancelled) setSectorOptions([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+  // This ticker's CURATED weighted industry split, straight from
+  // symbols.json (GET /api/symbols -- main.load_sectors/apply_sector_
+  // overrides' own "sectors" field) -- fetched per-ticker so the editor
+  // can show/restore every existing entry, not just the single primary
+  // industry sorted_screen.csv's `sector` column carries (see `sector`
+  // below, from the momentum/CSV fetch).
+  const [curatedSectors, setCuratedSectors] = useState<{ ticker: string | null; entries: SectorEntry[] | null }>({
+    ticker: null,
+    entries: null,
+  })
+  useEffect(() => {
+    let cancelled = false
+    fetch(IB_SYMBOLS_URL)
+      .then((r) => (r.ok ? r.json() : { symbols: [] }))
+      .then((d) => {
+        if (cancelled) return
+        const rows: { symbol?: string; sectors?: SectorEntry[] }[] = Array.isArray(d.symbols) ? d.symbols : []
+        const row = rows.find((r) => (r.symbol || '').toUpperCase() === ticker.toUpperCase())
+        setCuratedSectors({ ticker, entries: row?.sectors || null })
+      })
+      .catch(() => {
+        if (!cancelled) setCuratedSectors({ ticker, entries: null })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [ticker])
+
+  const [sectorEditing, setSectorEditing] = useState(false)
+  const [sectorSaving, setSectorSaving] = useState(false)
+  const [sectorError, setSectorError] = useState<string | null>(null)
+  // Draft rows while editing -- weight kept as a STRING (whole percent,
+  // e.g. "60") since it's a live-typed input, parsed back to a 0-1
+  // fraction only on save.
+  const [sectorDraft, setSectorDraft] = useState<{ industry: string; weight: string }[]>([])
+  // Local override of the curated entries once a save succeeds, so the
+  // page reflects the change immediately rather than waiting on the next
+  // main.py recalc (which rewrites sorted_screen.csv) or a re-fetch of
+  // /api/symbols.
+  const [sectorOverride, setSectorOverride] = useState<{ ticker: string | null; entries: SectorEntry[] | null }>({
+    ticker: null,
+    entries: null,
+  })
+
   useEffect(() => {
     let cancelled = false
     fetch('/raw_data.json')
@@ -479,6 +553,31 @@ export default function AssetView({ ticker }: { ticker: string }) {
   // different (absolute, cross-origin) URL.
   const news = useTickerSeries<NewsArticle[]>(IB_NEWS_URL, ticker)
 
+  // GET /api/score-history?ticker=... (ib_server.py) -- one point per
+  // dated snapshot in data/output/history/ this ticker was scored in (see
+  // ib_server.py's _read_score_history). Not a {ticker: T} map like the
+  // useTickerSeries callers above -- the ticker is a query param, not a
+  // key -- so this gets its own small fetch effect instead.
+  const [scoreHistory, setScoreHistory] = useState<{ ticker: string | null; series: ScorePercentilePoint[] | null }>({
+    ticker: null,
+    series: null,
+  })
+  useEffect(() => {
+    let cancelled = false
+    fetch(`${IB_SCORE_HISTORY_URL}?ticker=${encodeURIComponent(ticker)}`)
+      .then((r) => (r.ok ? r.json() : []))
+      .then((rows: ScorePercentilePoint[]) => {
+        if (!cancelled) setScoreHistory({ ticker, series: Array.isArray(rows) ? rows : [] })
+      })
+      .catch(() => {
+        if (!cancelled) setScoreHistory({ ticker, series: null })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [ticker])
+  const scorePercentileHistory = scoreHistory.ticker === ticker ? scoreHistory.series : null
+
   // momentum/meanReversion/rating (see scoring.py's momentum_rank/
   // mean_reversion_rank and score_rows' own rating bucketing) only live
   // in sorted_screen.csv, not raw_data.json's yfinance payload -- a
@@ -493,6 +592,8 @@ export default function AssetView({ ticker }: { ticker: string }) {
     eulerRevGrowth1y: number | null
     blendedForwardEps: number | null
     shortIntRank: number | null
+    shortVolumeRatioRank: number | null
+    sector: string | null
   }>({
     ticker: null,
     momentum: null,
@@ -501,6 +602,8 @@ export default function AssetView({ ticker }: { ticker: string }) {
     eulerRevGrowth1y: null,
     blendedForwardEps: null,
     shortIntRank: null,
+    shortVolumeRatioRank: null,
+    sector: null,
   })
   useEffect(() => {
     let cancelled = false
@@ -528,12 +631,22 @@ export default function AssetView({ ticker }: { ticker: string }) {
           // overwriting that field, and is used only to derive the
           // implied "Fwd PE (blend)" stat below.
           blendedForwardEps: toNum(row?.forwardEps),
-          // Same 4-leg blended short-interest rank ScreenerView.tsx's own
-          // Subrank shows (see screenerFactors.computeShortInterestRanks'
-          // own docstring) -- needs the FULL row set (a cross-sectional
-          // rank, not a per-ticker value), which is why this fetch parses
-          // every row rather than just this ticker's.
+          // Same 2-leg blended short-interest rank (pctOfFloat/
+          // changePercent) ScreenerView.tsx's own Subrank shows (see
+          // screenerFactors.computeShortInterestRanks' own docstring) --
+          // needs the FULL row set (a cross-sectional rank, not a
+          // per-ticker value), which is why this fetch parses every row
+          // rather than just this ticker's. shortVolumeRatioRank/
+          // daysToCoverRank are the separate standalone factors split out
+          // of this one.
           shortIntRank: computeShortInterestRanks(rows).get(ticker) ?? null,
+          shortVolumeRatioRank: computeShortVolumeRatioRank(rows).get(ticker) ?? null,
+          // The CURATED industry (main.apply_sector_overrides' own
+          // symbols.json "sector" field when set, else yfinance's live
+          // `industry`) -- what scoring/sector-relative-strength/the
+          // Screener actually use, not info.industry below (raw_data.
+          // json's unoverridden yfinance value).
+          sector: row?.sector || null,
         })
       })
       .catch(() => {
@@ -546,6 +659,8 @@ export default function AssetView({ ticker }: { ticker: string }) {
             eulerRevGrowth1y: null,
             blendedForwardEps: null,
             shortIntRank: null,
+            shortVolumeRatioRank: null,
+            sector: null,
           })
         }
       })
@@ -560,6 +675,8 @@ export default function AssetView({ ticker }: { ticker: string }) {
     eulerRevGrowth1y,
     blendedForwardEps,
     shortIntRank,
+    shortVolumeRatioRank,
+    sector,
   } = momentum.ticker === ticker
     ? momentum
     : {
@@ -569,7 +686,81 @@ export default function AssetView({ ticker }: { ticker: string }) {
         eulerRevGrowth1y: null,
         blendedForwardEps: null,
         shortIntRank: null,
+        shortVolumeRatioRank: null,
+        sector: null,
       }
+
+  // Precedence: a just-saved override (this session) > symbols.json's own
+  // curated "sectors" list (fetched above) > sorted_screen.csv's single
+  // `sector` column (the live-yfinance fallback every ticker without a
+  // curated entry still gets, wrapped as a one-element 100%-weight list
+  // so the editor always has at least one row to show/start from).
+  const displayedEntries: SectorEntry[] =
+    sectorOverride.ticker === ticker && sectorOverride.entries
+      ? sectorOverride.entries
+      : curatedSectors.ticker === ticker && curatedSectors.entries
+        ? curatedSectors.entries
+        : sector
+          ? [{ industry: sector, weight: 1 }]
+          : []
+
+  function startSectorEdit() {
+    setSectorDraft(
+      (displayedEntries.length ? displayedEntries : [{ industry: '', weight: 1 }]).map((e) => ({
+        industry: e.industry,
+        weight: String(Math.round(e.weight * 100)),
+      }))
+    )
+    setSectorError(null)
+    setSectorEditing(true)
+  }
+
+  function addSectorDraftRow() {
+    setSectorDraft((rows) => [...rows, { industry: '', weight: '0' }])
+  }
+
+  function removeSectorDraftRow(i: number) {
+    setSectorDraft((rows) => rows.filter((_, idx) => idx !== i))
+  }
+
+  function updateSectorDraftRow(i: number, patch: Partial<{ industry: string; weight: string }>) {
+    setSectorDraft((rows) => rows.map((r, idx) => (idx === i ? { ...r, ...patch } : r)))
+  }
+
+  const sectorDraftWeightPct = sectorDraft.reduce((sum, r) => sum + (Number(r.weight) || 0), 0)
+
+  function saveSector() {
+    const entries = sectorDraft
+      .filter((r) => r.industry)
+      .map((r) => ({ industry: r.industry, weight: (Number(r.weight) || 0) / 100 }))
+    if (!entries.length) {
+      setSectorError('Pick at least one industry')
+      return
+    }
+    const total = entries.reduce((sum, e) => sum + e.weight, 0)
+    if (Math.abs(total - 1) > 0.005) {
+      setSectorError(`Weights must sum to 100% (currently ${Math.round(total * 100)}%)`)
+      return
+    }
+    setSectorSaving(true)
+    setSectorError(null)
+    fetch(IB_SET_SECTOR_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: ticker, sectors: entries }),
+    })
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((d) => {
+        if (d.error) {
+          setSectorError(d.error)
+          return
+        }
+        setSectorOverride({ ticker, entries: Array.isArray(d.sectors) ? d.sectors : null })
+        setSectorEditing(false)
+      })
+      .catch(() => setSectorError('Failed to save sector'))
+      .finally(() => setSectorSaving(false))
+  }
 
   // data/output/simulations.json's own per-ticker simulation result (see
   // modules/simulations.py) -- an ARRAY (one entry per attempted ticker,
@@ -656,6 +847,88 @@ export default function AssetView({ ticker }: { ticker: string }) {
             </div>
           </div>
         )}
+        <div className="sector-row">
+          {sectorEditing ? (
+            <div className="sector-editor">
+              {sectorDraft.map((row, i) => (
+                <div className="sector-editor-row" key={i}>
+                  <select
+                    className="sector-select"
+                    value={row.industry}
+                    onChange={(e) => updateSectorDraftRow(i, { industry: e.target.value })}
+                    disabled={sectorSaving}
+                  >
+                    <option value="">— pick an industry —</option>
+                    {sectorOptions.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    className="sector-weight-input"
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={row.weight}
+                    onChange={(e) => updateSectorDraftRow(i, { weight: e.target.value })}
+                    disabled={sectorSaving}
+                  />
+                  <span className="sector-weight-pct">%</span>
+                  {sectorDraft.length > 1 && (
+                    <button
+                      type="button"
+                      className="sector-btn secondary"
+                      onClick={() => removeSectorDraftRow(i)}
+                      disabled={sectorSaving}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              ))}
+              <div className="sector-editor-row">
+                <button type="button" className="sector-btn secondary" onClick={addSectorDraftRow} disabled={sectorSaving}>
+                  + Add industry
+                </button>
+                <span className={`sector-weight-total${Math.round(sectorDraftWeightPct) === 100 ? '' : ' sector-weight-off'}`}>
+                  Total: {Math.round(sectorDraftWeightPct)}%
+                </span>
+              </div>
+              <div className="sector-editor-row">
+                <button type="button" className="sector-btn" onClick={saveSector} disabled={sectorSaving}>
+                  {sectorSaving ? 'Saving…' : 'Save'}
+                </button>
+                <button
+                  type="button"
+                  className="sector-btn secondary"
+                  onClick={() => setSectorEditing(false)}
+                  disabled={sectorSaving}
+                >
+                  Cancel
+                </button>
+              </div>
+              {sectorError && <span className="sector-error">{sectorError}</span>}
+            </div>
+          ) : (
+            <>
+              <span className="sector-label">
+                {displayedEntries.length
+                  ? [...displayedEntries]
+                      .sort((a, b) => b.weight - a.weight)
+                      .map((e) => (displayedEntries.length > 1 ? `${e.industry} ${Math.round(e.weight * 100)}%` : e.industry))
+                      .join(' / ')
+                  : 'Unclassified'}
+                {displayedEntries.length === 1 && (
+                  <span className="sector-group"> · {getSectorGroup(displayedEntries[0].industry)}</span>
+                )}
+              </span>
+              <button type="button" className="sector-btn" onClick={startSectorEdit}>
+                Edit
+              </button>
+            </>
+          )}
+        </div>
       </header>
 
       <div className="tab-bar">
@@ -688,16 +961,19 @@ export default function AssetView({ ticker }: { ticker: string }) {
 
       {loaded && tab === 'overview' && (
         <>
-          {(Boolean(info.longBusinessSummary) || (priceHistory && priceHistory.length > 1)) && (
-            <div className="asset-two-col-row">
-              {Boolean(info.longBusinessSummary) && (
-                <div className="asset-card asset-summary">
-                  <h2>Business Summary</h2>
-                  <p>{info.longBusinessSummary as string}</p>
-                </div>
-              )}
+          {Boolean(info.longBusinessSummary) && (
+            <div className="asset-card asset-summary asset-summary-full">
+              <h2>Business Summary</h2>
+              <p>{info.longBusinessSummary as string}</p>
+            </div>
+          )}
 
+          {((priceHistory && priceHistory.length > 1) || (scorePercentileHistory && scorePercentileHistory.length > 1)) && (
+            <div className="asset-two-col-row">
               {priceHistory && priceHistory.length > 1 && <PriceChart data={priceHistory} />}
+              {scorePercentileHistory && scorePercentileHistory.length > 1 && (
+                <ScorePercentileChart data={scorePercentileHistory} />
+              )}
             </div>
           )}
 
@@ -859,6 +1135,7 @@ export default function AssetView({ ticker }: { ticker: string }) {
             />
             <Stat label="Short % of Float" value={fmtPct(info.shortPercentOfFloat)} />
             <Stat label="Short Interest (blend)" value={shortIntRank !== null ? `#${shortIntRank}` : '—'} />
+            <Stat label="Short Volume Ratio (rank)" value={shortVolumeRatioRank !== null ? `#${shortVolumeRatioRank}` : '—'} />
           </Section>
 
           <Section title="Price Targets">

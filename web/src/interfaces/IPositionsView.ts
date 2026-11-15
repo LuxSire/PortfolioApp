@@ -28,6 +28,7 @@ export interface TickerInfo {
   // from Recommendations' own blocked read within a session, until the
   // next screener refresh.
   trend: number | null
+  trendR10: number | null
   priceVolAnnualized: number | null
   eulerRevGrowth1y: number | null
 }

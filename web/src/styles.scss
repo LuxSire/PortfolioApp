@@ -282,6 +282,28 @@ body {
   white-space: nowrap;
 }
 
+/* 5d/30d close-to-close return badges next to today's daily move on a
+   Recommendations card (PriceStat) -- same size/spacing as .move-sigma,
+   same green/red/neutral palette as the 1d .live-price badge right next
+   to it (var(--good)/var(--bad)/var(--ink), not the plain .perf-pos/
+   .perf-neg classes, which only carry color when scoped under
+   tr.row-held/tr.row-target -- unscoped elsewhere in this file). */
+.move-period {
+  font-size: 10px;
+  font-weight: 500;
+  margin-left: 4px;
+  white-space: nowrap;
+  color: var(--ink);
+}
+
+.move-period.perf-pos {
+  color: var(--good);
+}
+
+.move-period.perf-neg {
+  color: var(--bad);
+}
+
 /* Positions page: Expected Portfolio Performance (left) and the Trading robot
    panel (right) on ONE row -- explicit instruction, not stacked. Wraps under
    each other only on a narrow window. */
@@ -790,6 +812,94 @@ header.masthead .title-block p {
   flex-wrap: wrap;
 }
 
+// AssetView.tsx's sector/industry row (under the stat-row, same masthead)
+// -- displays the curated industry (symbols.json's "sector" override when
+// set, else live yfinance) plus its coarse sectorGroups.js group, with an
+// Edit button that swaps the label for a <select> of every recognized
+// industry (GET /api/sectors) and a Save/Cancel pair.
+.sector-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
+
+.sector-label {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.sector-group {
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+.sector-select {
+  font-size: 13px;
+  padding: 2px 6px;
+}
+
+.sector-btn {
+  font-size: 12px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.sector-btn.secondary {
+  opacity: 0.7;
+}
+
+.sector-btn:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.sector-error {
+  font-size: 12px;
+  color: var(--bad);
+}
+
+// Multi-industry editor (one .sector-editor-row per industry/weight pair,
+// plus an "+ Add industry" row and a Save/Cancel row) -- replaces the
+// single sector-label/Edit-button pair while sectorEditing is true.
+.sector-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sector-editor-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sector-weight-input {
+  width: 56px;
+  font-size: 13px;
+  padding: 2px 6px;
+}
+
+.sector-weight-pct {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.sector-weight-total {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.sector-weight-total.sector-weight-off {
+  color: var(--bad);
+  font-weight: 600;
+}
+
 .stat {
   display: flex;
   flex-direction: column;
@@ -924,6 +1034,17 @@ header.masthead .title-block p {
 
 .asset-summary p:last-child {
   margin-bottom: 0;
+}
+
+/* Business Summary now spans the full page width on its own row (explicit
+   instruction, 2026-11-09), no longer sharing .asset-two-col-row with
+   PriceChart -- which moved into its own row below, split evenly with
+   ScorePercentileChart (see AssetView.tsx). width: 100% is belt-and-
+   suspenders here, not strictly needed outside a flex row, but keeps this
+   card's full-width intent explicit rather than relying on it just being
+   a plain block by default. */
+.asset-summary-full {
+  width: 100%;
 }
 
 /* Generic two-card row for Asset.tsx — flex-start (not the flex default,
@@ -1294,6 +1415,30 @@ header.masthead .title-block p {
   outline-offset: 1px;
 }
 
+.add-asset-row input {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13.5px;
+}
+
+.add-asset-symbol {
+  width: 140px;
+  text-transform: uppercase;
+}
+
+.add-asset-field {
+  width: 90px;
+}
+
+.add-asset-row button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .sector-control {
   position: relative;
 }
@@ -1503,6 +1648,77 @@ button.sector-toggle .chip-count {
 
 .position-filter input {
   cursor: pointer;
+}
+
+/* On/off switch for a per-row DB-backed toggle (AssetsView's active/
+   inactive control) -- deliberately NOT .position-filter's plain
+   checkbox (that one's a local UI filter, this one fires a POST and
+   mutates symbols.json, so it reads as a heavier, more deliberate
+   action: a sliding track rather than a tick square). Hides the real
+   checkbox (opacity 0, not display: none, so it stays in the tab order
+   and keeps native keyboard/click semantics) and renders the track/knob
+   from :checked + sibling selectors alone -- no JS beyond the existing
+   onChange. */
+.toggle-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.toggle-switch input {
+  position: absolute;
+  opacity: 0;
+  width: 34px;
+  height: 18px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.toggle-switch-track {
+  position: relative;
+  width: 34px;
+  height: 18px;
+  border-radius: 9px;
+  background: var(--line);
+  transition: background 0.15s ease;
+  flex-shrink: 0;
+}
+
+.toggle-switch-track::before {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transition: transform 0.15s ease;
+}
+
+.toggle-switch input:checked + .toggle-switch-track {
+  background: var(--good);
+}
+
+.toggle-switch input:checked + .toggle-switch-track::before {
+  transform: translateX(16px);
+}
+
+.toggle-switch input:disabled + .toggle-switch-track {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.toggle-switch.pending {
+  cursor: default;
+}
+
+.toggle-switch-label {
+  color: var(--ink);
+  font-size: 13px;
 }
 
 /* No overflow at all here (correction of an earlier attempt at this same
@@ -1934,6 +2150,16 @@ td.col-name.earnings-soon,
 
 .sector-group-pnl.bad {
   color: var(--bad);
+}
+
+/* Marks the first row of every sector group after the first (see gi > 0
+   in PositionsView.tsx) with a wide, colored top border across the whole
+   row -- explicit instruction: the rowSpan'd .sector-group-cell alone
+   (a thin 1px border-right) wasn't a visible enough break between
+   sectors, especially for a one-row sector that's easy to read as still
+   part of the previous group. */
+.positions-table-wrap tbody tr.sector-boundary td {
+  border-top: 3px solid var(--accent);
 }
 
 /* Sectors tab's expandable Sector > Industry > Asset tree (see
@@ -2559,6 +2785,25 @@ tr.row-target {
   color: var(--bad);
 }
 
+/* Gate-status light next to the thumbs-down count -- explicit
+   instruction, 2026-10-29: green when the card cleared every entry gate,
+   yellow when a gate (run_up, reliable_beater, earnings, trend, ...)
+   blocked it. Lucide's CircleDot, stroke-colored same as ThumbsUp/
+   ThumbsDown above -- color set directly on the icon wins over the
+   thumbs-down span's inherited --bad regardless of selector order. */
+.recommendation-semaphore-icon {
+  margin-left: 4px;
+  vertical-align: -2px;
+}
+
+.recommendation-semaphore-icon.recommendation-semaphore-green {
+  color: var(--good);
+}
+
+.recommendation-semaphore-icon.recommendation-semaphore-yellow {
+  color: var(--warn);
+}
+
 .recommendation-card-header {
   display: flex;
   align-items: flex-start;
@@ -2639,6 +2884,8 @@ tr.row-target {
 
 .recommendation-card-stats {
   display: flex;
+  flex-wrap: wrap;
+  row-gap: 4px;
   gap: 20px;
   // Explicit instruction: Price (the first stat here) was sitting flush against
   // the card's own left padding, reading as too tight/cramped against the edge.

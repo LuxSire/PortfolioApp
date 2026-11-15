@@ -194,7 +194,7 @@ const GROUP_ORDER: Record<GroupKey, number> = GROUPS.reduce(
 export default function BacktestingView() {
   const [data, setData] = useState<Backtest | null>(null)
   const [error, setError] = useState(false)
-  const [groupFilter, setGroupFilter] = useState<GroupKey | 'all'>('all')
+  const [groupFilter, setGroupFilter] = useState<GroupKey | 'all' | 'restricted_2'>('all')
   const [weekPage, setWeekPage] = useState(0)
   // Symbol filter for the Candidates table at the bottom of the page (see visibleRows below).
   const [tickerSearch, setTickerSearch] = useState('')
@@ -273,7 +273,23 @@ export default function BacktestingView() {
     })
   }, [weeks])
 
-  const groupRows = groupFilter === 'all' ? tickerRows : tickerRows.filter((r) => r.group === groupFilter)
+  // The 2.5% tab is a tighter SUBSET of long_strong_buy/short_strong_sell
+  // (same cut modules/backtest.py's RESTRICTED_PCT_2/portfolioRestricted2
+  // use), not its own GroupKey -- a ticker's own `pct` decides whether it
+  // actually clears the tighter cut this week, same logic
+  // effectiveGroupLabel already uses to pick its displayed label.
+  const isRestricted2 = (r: (typeof tickerRows)[number]) => {
+    if (r.pct === null) return false
+    if (r.group === 'long_strong_buy') return r.pct < RESTRICTED_PCT_2
+    if (r.group === 'short_strong_sell') return r.pct >= 1 - RESTRICTED_PCT_2
+    return false
+  }
+  const groupRows =
+    groupFilter === 'all'
+      ? tickerRows
+      : groupFilter === 'restricted_2'
+        ? tickerRows.filter(isRestricted2)
+        : tickerRows.filter((r) => r.group === groupFilter)
   // Symbol filter for the Candidates table (explicit instruction) -- plain substring
   // match against the ticker, case-insensitive; applied on top of the group tab above.
   const tickerSearchTrimmed = tickerSearch.trim().toUpperCase()
@@ -871,14 +887,18 @@ export default function BacktestingView() {
               />
             </div>
             <div className="tab-bar">
-              {(['all', ...GROUPS] as const).map((g) => (
+              {(['all', ...GROUPS, 'restricted_2'] as const).map((g) => (
                 <button
                   key={g}
                   type="button"
                   className={`tab-btn${groupFilter === g ? ' active' : ''}`}
                   onClick={() => setGroupFilter(g)}
                 >
-                  {g === 'all' ? `All (${tickerRows.length})` : GROUP_LABEL[g]}
+                  {g === 'all'
+                    ? `All (${tickerRows.length})`
+                    : g === 'restricted_2'
+                      ? `2.5% Portfolio (${tickerRows.filter(isRestricted2).length})`
+                      : GROUP_LABEL[g]}
                 </button>
               ))}
             </div>

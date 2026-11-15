@@ -91,6 +91,8 @@ export interface ScreenerRow extends RawScreenerRow {
   diffRank: number | null
   liqRank: number | null
   shortIntRank: number | null
+  daysToCoverRank: number | null
+  shortVolumeRatioRank: number | null
   sentRank: number | null
   newsSentRank: number | null
   instChangeRank: number | null

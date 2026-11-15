@@ -394,12 +394,13 @@ def fetch_short_volume(tickers, out_file=SHORT_VOLUME_FILE, window_days=SHORT_VO
     window_days // 2 usable days are available, so a name with a
     thin/gappy FINRA tape doesn't get a ratio built off 1-2 noisy points.
 
-    Feeds modules.scoring.load_short_interest_scores, which merges this
-    in as a fourth leg of short_interest_rank alongside pctOfFloat/
-    daysToCover/changePercent (see that function's own docstring) --
-    equal 1/4 weight, same contrarian direction (higher ratio = more of
-    that name's trading is short-side = better). Same thread-pool-over-a-
-    shared-rate-limit shape as fetch_analyst_grades/fetch_fair_values --
+    Feeds modules.scoring.load_short_interest_scores, which this ticker's
+    entry passes through to short_volume_ratio_rank -- its own standalone
+    factor (split out of short_interest_rank's old 1-of-4 blend,
+    2026-10-31 -- see that function's own docstring), same contrarian
+    direction (higher ratio = more of that name's trading is short-side =
+    better). Same thread-pool-over-a-shared-rate-limit shape as
+    fetch_analyst_grades/fetch_fair_values --
     errors logged and skipped per-ticker rather than aborting the batch."""
     results = {}
     errors = []

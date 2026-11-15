@@ -25,6 +25,25 @@ export interface ScoringFactor {
   // enough observations yet (e.g. right after a new factor is added).
   ic: number | null
   icObservations: number | null
+  // Same Spearman rank IC, broken down per scoring model (the same five
+  // columns as the weights above) instead of pooled across all of them --
+  // a factor can read fine overall while being dead, or much stronger,
+  // inside just one sector's own weight column.
+  icByModel: Record<string, { ic: number | null; icObservations: number | null }>
+}
+
+// GET /api/scoring-formula's "correlation" field -- pairwise Spearman
+// rank correlation between every two FACTOR_WEIGHTS factors' own ranks
+// (modules.backtest.factor_rank_correlation), NOT vs. forward return like
+// ScoringFactor.ic above (factor vs. factor, not factor vs. return). Same
+// order both ways; matrix[i][j] is the correlation between factors[i] and
+// factors[j]; diagonal is always 1; a cell is null below the backtest's
+// own minimum-observations floor. null (the whole field) when the
+// backtest hasn't been run since this was added.
+export interface FactorCorrelation {
+  factors: string[]
+  labels: string[]
+  matrix: (number | null)[][]
 }
 
 // One row of the Rating Breakdown table -- sorted_screen.csv's `rating`
