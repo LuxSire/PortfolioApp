@@ -714,6 +714,18 @@ RAW_PE_ABSOLUTE_CAP = 100.0
 # excluding a ticker outright.
 OWN_PE_CONSISTENCY_MIN = 0.4
 OWN_PE_CONSISTENCY_MAX = 2.5
+# TARGET_PE_BLEND_LOG_SCALE: decay speed (in natural-log units) of
+# _pe_for_target_conversion's trust in own_pe as it moves away from
+# industry_pe -- the log-ratio distance at which trust drops to exactly
+# 50% (own_pe/industry_pe = e^scale either direction). 4.0 means a stock's
+# own multiple has to differ from its industry's by ~55x before the blend
+# meaningfully doubts it -- a soft, rarely-binding correction (explicit
+# instruction, 2026-11-15, chosen from a 1.0-6.0 scale sweep against a
+# 7-week backtest IC: 1.0 was too aggressive, materially hurting IC while
+# fully correcting CDNL/SNDK-style cases; 4.0 trims them only partway
+# -221%->138% for CDNL, 644%->335% for SNDK -- for a near-free ~3% IC
+# cost). See _pe_for_target_conversion's own comment for the full formula.
+TARGET_PE_BLEND_LOG_SCALE = 4.0
 # A blend of anchorEps itself toward currentPrice/ownPE was tried and
 # REVERTED (see anchor_eps's own comment below, where it used to apply) --
 # it empirically widened simReturn's gap from current price for ordinary
@@ -1287,6 +1299,31 @@ def _log_compress_multiple(raw_multiple, industry_multiple, max_ratio):
     return industry_multiple * math.exp(compressed_log_ratio)
 
 
+def _pe_for_target_conversion(own_pe, industry_pe, scale=TARGET_PE_BLEND_LOG_SCALE):
+    """own_pe, blended toward industry_pe as it moves away from it in
+    EITHER direction -- converting an analyst PRICE target into an implied
+    EPS (target_price / pe) implicitly assumes that SAME multiple still
+    applies to the target price, a weaker assumption the further own_pe
+    already sits from its peer group's own multiple. Works in log space (a
+    P/E ratio is multiplicative) via a Cauchy-shaped weight centered on
+    log_ratio=0: weight = 1 / (1 + (log_ratio/scale)**2) -- 1.0 (full trust
+    in own_pe) at parity with industry_pe, decaying smoothly and
+    symmetrically as the ratio moves away from 1 in either direction,
+    never hitting a hard cliff. scale is the log-distance at which trust
+    drops to exactly 50% (own_pe/industry_pe = e**scale either way) -- see
+    TARGET_PE_BLEND_LOG_SCALE's own comment for why 4.0 was chosen over a
+    more aggressive value. Unlike _log_compress_multiple (which only
+    softens a PREMIUM, since a real discount is its own informative signal
+    for THAT use -- pricing mu_pe), this is symmetric -- both directions
+    make the target_price/pe conversion specifically less trustworthy, not
+    just an upside premium."""
+    if own_pe is None or industry_pe is None or industry_pe <= 0 or own_pe <= 0:
+        return own_pe
+    log_ratio = math.log(own_pe / industry_pe)
+    weight = 1.0 / (1.0 + (log_ratio / scale) ** 2)
+    return weight * own_pe + (1.0 - weight) * industry_pe
+
+
 def _price_stats(prices, current_price):
     """mean/median/stdev/percentiles + P(price > current_price) for one
     already-simulated numpy array of prices."""
@@ -1723,27 +1760,27 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
         _log_compress_multiple(own_pe, industry_pe, OWN_PE_BLEND_CAP_MULTIPLE)
         if own_pe_consistent and industry_pe is not None and industry_pe > 0 else None
     )
-    # A symmetric own_pe/industry_pe blend was tried here for converting
-    # an analyst PRICE TARGET into an implied EPS (target_implied_eps_1
-    # below, and the simulated path's target_low_eps/target_high_eps) --
-    # REVERTED (explicit instruction, 2026-11-15): it did fix CDNL/PHAT/
-    # SNDK/BCRX-style individually-absurd simReturn outputs (a stock
-    # trading at a steep discount to its own industry multiple had a
-    # stale target price inflate its implied EPS when divided by that
-    # depressed own_pe), but a 7-week backtest comparison (isolating this
-    # change alone via modules.backtest's factor_rank_ic machinery, same
-    # 11,429 paired observations both ways) showed it dragged the
-    # simReturn/forward-return Spearman IC from the old formula's 0.0220
-    # down to 0.0088 -- pulling only this fix back out recovered 0.0244,
-    # ABOVE the old baseline, while the other three same-session changes
-    # (CAPM discount rate, leverage_vol, stale_vol) each moved the IC by
-    # <0.001 on their own. Likely explanation: deeply-discounted-vs-peers
-    # names (often recently collapsed) tended to BOUNCE over the next 5
-    # trading days in this sample, so the old formula's inflated number
-    # was correlating with real (if coincidental) forward moves that the
-    # fix removed along with the genuine distortion. Too thin a sample (7
-    # weeks) to know if that's a real, exploitable pattern or noise --
-    # revisit once more weeks accumulate.
+    # Separate blend for converting an analyst PRICE TARGET into an
+    # implied EPS (target_implied_eps_1 below, and the simulated path's
+    # target_low_eps/target_high_eps) -- see _pe_for_target_conversion's
+    # own comment for why this needs a SYMMETRIC (not premium-only) blend
+    # toward industry_pe, distinct from own_pe_for_blend's role in mu_pe.
+    # A scale=1.0 (full-strength) version of this was tried and REVERTED
+    # (2026-11-15): it fixed CDNL/PHAT/SNDK/BCRX-style individually-absurd
+    # simReturn outputs, but a 7-week isolated backtest comparison dragged
+    # the simReturn/forward-return IC from 0.0244 (no fix) down to 0.0088.
+    # A scale sweep (1.0/1.5/2.0/2.5/3.0/4.0/6.0, same 11,429 paired
+    # observations each time) showed a clean, monotonic tradeoff -- IC
+    # recovers toward the no-fix baseline as scale softens, with no sweet
+    # spot where correction strength and IC both improve together.
+    # TARGET_PE_BLEND_LOG_SCALE=4.0 chosen (explicit instruction) as the
+    # lighter-touch end of that tradeoff: CDNL's simReturn still comes
+    # down (221%->138%), SNDK's too (644%->335%), while the IC cost is
+    # within the sample's own noise (0.0244->0.0237, ~3% relative).
+    own_pe_for_target = (
+        _pe_for_target_conversion(own_pe, industry_pe)
+        if own_pe_consistent and industry_pe is not None and industry_pe > 0 else own_pe
+    )
 
     if industry_pe is not None and industry_pe > 0:
         anchor_eps = current_price / industry_pe
@@ -2019,7 +2056,7 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     # target_implied_eps_1 enough to drag direct_eps_1 up to $42.75 against
     # a real forwardEps of just $14.27.
     if target_mean_price and own_pe_consistent and n_analysts:
-        target_implied_eps_1 = target_mean_price / own_pe
+        target_implied_eps_1 = target_mean_price / own_pe_for_target
         consensus_score = to_float(row.get("analystConsensus"))
         consensus_weight = TARGET_BLEND_WEIGHT_PER_CONSENSUS * abs(consensus_score) if consensus_score is not None else 0.0
         target_weight = min(
@@ -2678,8 +2715,8 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
             target_low_price is not None and target_high_price is not None
             and not thin_coverage and own_pe_consistent and fwd_eps is not None and fwd_eps > 0
         ):
-            target_low_eps = target_low_price / own_pe
-            target_high_eps = target_high_price / own_pe
+            target_low_eps = target_low_price / own_pe_for_target
+            target_high_eps = target_high_price / own_pe_for_target
             g_fwd_low = max(GROWTH_FLOOR, min(GROWTH_CAP, target_low_eps / fwd_eps - 1.0))
             g_fwd_high = max(GROWTH_FLOOR, min(GROWTH_CAP, target_high_eps / fwd_eps - 1.0))
             # Clamped at 0 -- a data anomaly (e.g. the low target implies

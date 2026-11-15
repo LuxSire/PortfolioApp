@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
-import { AlertTriangle, Flag, Info, Search, ThumbsDown, ThumbsUp } from 'lucide-react'
+import { AlertTriangle, CircleDot, Flag, Info, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react'
 import { parseCSV } from '../csv'
-import { fmtEarningsDate, useNowTick } from '../earnings'
+import { fmtEarningsDate } from '../earnings'
 import { mostRecentCompletedTradingDay } from '../ibFreshness'
 import { IB_SCORING_FORMULA_URL, IB_STREAM_URL } from '../ibStream'
 import { useCashEquivalents } from '../nonEquityHoldings'
@@ -10,7 +10,6 @@ import {
   computeShortInterestRanks,
   fmtPct,
   fmtPrice,
-  IMPLIED_PE_MIN_EPS_FRACTION,
   ratingClass,
 } from '../screenerFactors'
 import { getSectorGroup, sectorGroupLabel } from '../sectorGroups'
@@ -216,6 +215,7 @@ type Signal = 'good' | 'bad' | null
 // the filter catalog for that reason).
 type RationaleFactor =
   | 'revenueGrowth'
+  | 'earningsGrowth'
   | 'momentum'
   | 'entryTiming'
   | 'earningsSurprise'
@@ -227,6 +227,7 @@ type RationaleFactor =
   | 'targetUpside'
   | 'simulationForecast'
   | 'simPerf'
+  | 'sectorRelStrength'
 type RationaleLine = { text: string; signal: Signal; factor?: RationaleFactor }
 
 // Catalog for the thumb-factor filter's own dropdown (see
@@ -236,7 +237,8 @@ type RationaleLine = { text: string; signal: Signal; factor?: RationaleFactor }
 // RationaleFactor; label is what the dropdown/filter chip shows.
 const THUMB_FACTORS: { key: RationaleFactor; label: string }[] = [
   { key: 'momentum', label: 'Reversal' },
-  { key: 'revenueGrowth', label: 'Revenue growth' },
+  { key: 'revenueGrowth', label: 'Rev growth' },
+  { key: 'earningsGrowth', label: 'Earn growth' },
   { key: 'epsTrend', label: 'EPS trend' },
   { key: 'shortInterest', label: 'Short interest' },
   { key: 'news', label: 'News' },
@@ -244,6 +246,7 @@ const THUMB_FACTORS: { key: RationaleFactor; label: string }[] = [
   { key: 'institutions', label: 'Institutions (13F)' },
   { key: 'targetUpside', label: 'Target upside' },
   { key: 'simulationForecast', label: 'Simulation forecast' },
+  { key: 'sectorRelStrength', label: 'Sector relative strength' },
 ]
 
 // Flattened good/bad pair per factor -- `name` doubles as both
@@ -272,6 +275,7 @@ const THUMB_FILTER_ITEMS: { name: string; factor: RationaleFactor; signal: 'good
 // its own weighted factor).
 const RATIONALE_FACTOR_TO_SCORING_KEY: Record<RationaleFactor, string | null> = {
   revenueGrowth: 'growth',
+  earningsGrowth: 'earnings_growth',
   momentum: 'momentum',
   entryTiming: null,
   // Maps to earnings_surprise's own weight -- earnings_pead shares this
@@ -287,6 +291,7 @@ const RATIONALE_FACTOR_TO_SCORING_KEY: Record<RationaleFactor, string | null> = 
   targetUpside: null,
   simulationForecast: null,
   simPerf: 'forecast_return',
+  sectorRelStrength: 'sector_rel_strength',
 }
 
 // One-shot, module-level cache of GET /api/scoring-formula -- every card on
@@ -409,38 +414,99 @@ function revenueGrowthLine(c: Candidate, side: 'Long' | 'Short'): RationaleLine 
   if (c.revenueGrowth === null || c.revenueGrowth === undefined) return null
   const expSuffix =
     c.eulerRevGrowth1y !== null && c.eulerRevGrowth1y !== undefined ? ` (exp ${fmtPct(c.eulerRevGrowth1y)})` : ''
+  // Folded in, short-only (explicit instruction, 2026-10-24: was its own
+  // long sentence, shortGrowthWarningLine -- now just a quick "⚠ >10%"
+  // tag on this same line): trailing OR expected growth above
+  // SHORT_GROWTH_CEILING is a warning-only flag. Used to ALSO be a hard
+  // block when both legs were above it (shortGrowthBlocksEntry) -- that
+  // block is removed now (2026-11-14, see shortGrowthBlocksEntry's own
+  // comment), so this warning is the only treatment left either way.
+  const warning = side === 'Short' && [c.revenueGrowth, c.eulerRevGrowth1y].some((g) => typeof g === 'number' && g > SHORT_GROWTH_CEILING)
   return {
-    text: `Revenue growth ${fmtPct(c.revenueGrowth)}${expSuffix}`,
-    signal: revenueGrowthSignal(c.revenueGrowth, c.eulerRevGrowth1y, side),
+    text: `Rev growth ${fmtPct(c.revenueGrowth)}${expSuffix}${warning ? ' ⚠ >10%' : ''}`,
+    signal: warning ? 'bad' : revenueGrowthSignal(c.revenueGrowth, c.eulerRevGrowth1y, side),
     factor: 'revenueGrowth',
   }
 }
 
-// Fwd PE alongside its blended-EPS implied counterpart, shown together in
-// one line -- explicit instruction. forwardPE is yfinance's own raw
-// ratio; impliedFwdPE reproduces AssetView's own "Fwd PE (blend)" stat
-// (price / blended forwardEps, see modules.derive.reconcile_forward_eps
-// and the Candidate interface's own comment on forwardEps) rather than
-// trusting forwardPE to already reflect the blend -- it isn't recomputed
-// at write time, so the two numbers usually differ slightly. Informational
-// only (no thumb icon, no `factor`, same as oppositeMatchLine's plain-text
-// case) -- there's no established absolute forward-PE threshold anywhere
-// else in this file the way there is for short interest or insider
-// ownership, so no signal is invented here.
-//
-// Negative/near-zero blended EPS -> 'N/M' (see
-// screenerFactors.IMPLIED_PE_MIN_EPS_FRACTION's own comment) -- confirmed
-// live, CIFR blends yfinance's +0.217 fwdEps1y with Eulerpool's -0.270
-// into -0.027, which without this guard divides out to an absurd -630x.
+// Same trailing + "(exp X%)" format as revenueGrowthLine above, mirrored for
+// earnings growth -- see this function's own comment for why both legs are
+// the exact fields modules.simulations.py itself consumes.
+function earningsGrowthLine(c: Candidate, side: 'Long' | 'Short'): RationaleLine | null {
+  // Both legs here are the EXACT fields modules.simulations.py itself
+  // consumes, not just same-shaped lookalikes: c.earningsGrowth feeds
+  // convergence_growth_rate (the long-run reversion target, clamped to
+  // GROWTH_CAP there -- see that file's own comment), and fwdEps1y/
+  // fwdEps0y - 1 is the same ratio the sim's direct-chain year-1 EPS draw
+  // applies (fwd_eps / current_year_eps -- epsCurrentYear IS fwdEps0y, see
+  // modules.derive's reconcile_forward_eps). Both are 50/50 Yahoo/
+  // Eulerpool-blended, so this stays populated even when Yahoo's own
+  // "+1y" growth figure (estimateGrowth1y, which the simulation does NOT
+  // use anywhere) is empty -- e.g. LPG, thin analyst coverage. Guarded on
+  // a positive base, same as every other YoY calc in this project (see
+  // modules.derive._yoy) -- a negative/zero fwdEps0y makes the ratio
+  // meaningless.
+  const expected =
+    c.fwdEps0y !== null && c.fwdEps0y !== undefined && c.fwdEps0y > 0 &&
+    c.fwdEps1y !== null && c.fwdEps1y !== undefined
+      ? c.fwdEps1y / c.fwdEps0y - 1
+      : null
+  if (c.earningsGrowth === null || c.earningsGrowth === undefined) {
+    // c.earningsGrowth is deliberately left blank for a loss -> profit
+    // turnaround (modules.derive.fy_diluted_eps_growth/
+    // reconcile_earnings_growth, earningsGrowthSource="eg-turnaround") --
+    // a trailing % off a <=0 prior year is meaningless. earningsGrowth's
+    // ONLY role in the simulation is a 10% leg in convergence_growth_rate
+    // (the years-3-4 concave-reversion TARGET, 0.9*industryGrowthRate +
+    // 0.1*earningsGrowth) -- when it's None that just drops to pure
+    // industryGrowthRate, losing that one leg. Years 1-2 are UNAFFECTED
+    // either way: they're a 50/50 level-blend of ownGrowthRate (which
+    // never reads earningsGrowth to begin with -- see that var's own
+    // comment) and a direct consensus figure, forwardEps (fwdEps0y/
+    // fwdEps1y) for year 1 and eulerFwdEps2y for year 2 (see
+    // REAL_BASE_BLEND_WEIGHT's own comment). So the forward figure below
+    // is real sim input regardless of the turnaround flag, same as any
+    // other ticker -- shown labeled as a turnaround instead of omitting
+    // the whole bullet (explicit instruction, 2026-11-15, e.g. ANIP: FY
+    // -$1.04 -> $3.32).
+    if (c.earningsGrowthSource !== 'eg-turnaround' || expected === null) return null
+    return {
+      text: `Earn growth: turnaround (exp ${fmtPct(expected)})`,
+      signal: side === 'Long' ? 'good' : 'bad',
+      factor: 'earningsGrowth',
+    }
+  }
+  const expSuffix = expected !== null ? ` (exp ${fmtPct(expected)})` : ''
+  return {
+    text: `Earn growth ${fmtPct(c.earningsGrowth)}${expSuffix}`,
+    signal: revenueGrowthSignal(c.earningsGrowth, expected, side),
+    factor: 'earningsGrowth',
+  }
+}
+
+// Fwd PE alongside yearly EPS volatility, shown together in one line --
+// explicit instruction. forwardPE is yfinance's own raw ratio.
+// Informational only (no thumb icon, no `factor`, same as
+// oppositeMatchLine's plain-text case) -- there's no established absolute
+// forward-PE threshold anywhere else in this file the way there is for
+// short interest or insider ownership, so no signal is invented here.
 function fwdPeExpLine(c: Candidate): RationaleLine | null {
   if (c.forwardPE === null || c.forwardPE === undefined) return null
   if (typeof c.price !== 'number' || typeof c.forwardEps !== 'number') return null
-  const impliedFwdPEText =
-    c.forwardEps > c.price * IMPLIED_PE_MIN_EPS_FRACTION ? (c.price / c.forwardEps).toFixed(1) : 'N/M'
   // Equity REITs: forwardEps is forward FFO per share (modules/derive.reconcile_reit_ffo), so the
   // multiple is P/FFO, not P/E.
   const label = c.earningsBasis === 'FFO' ? 'Fwd P/FFO' : 'Fwd PE'
-  return { text: `${label} ${c.forwardPE.toFixed(1)} (exp ${impliedFwdPEText})`, signal: null }
+  // The parenthetical used to show price/forwardEps's own implied multiple
+  // -- c.forwardPE is yfinance's stale, unreconciled .info field while
+  // forwardEps gets overwritten by the blended fwdEps1y (see
+  // modules.derive.reconcile_forward_eps), so the two CAN disagree, but in
+  // practice usually round to the same 1-decimal figure, making the
+  // parenthetical redundant-looking rather than informative. Shows yearly
+  // EPS volatility instead (explicit instruction, 2026-11-15) -- a
+  // genuinely different number, not a near-duplicate of the one just shown.
+  const epsVolText =
+    c.epsVolatility !== null && c.epsVolatility !== undefined ? fmtPct(c.epsVolatility) : 'n/a'
+  return { text: `${label} ${c.forwardPE.toFixed(1)} (EPS vol ${epsVolText})`, signal: null }
 }
 
 // momentum is now the next-day Reversal Score (modules.derive.
@@ -454,9 +520,9 @@ function fwdPeExpLine(c: Candidate): RationaleLine | null {
 // are just score cut-offs here, not stock states. Informational line +
 // thumb only, no gate.
 function momentumZone(value: number): string {
-  if (value >= MOMENTUM_OVERBOUGHT) return 'deeply oversold, bounce likely'
+  if (value >= MOMENTUM_OVERBOUGHT) return 'deeply oversold'
   if (value >= MOMENTUM_NO_SELL) return 'oversold'
-  if (value <= MOMENTUM_OVERSOLD) return 'deeply overbought, pullback likely'
+  if (value <= MOMENTUM_OVERSOLD) return 'deeply overbought'
   if (value <= MOMENTUM_NO_BUY) return 'overbought'
   return 'neutral'
 }
@@ -475,19 +541,23 @@ function momentumSignal(value: number, side: 'Long' | 'Short'): Signal {
   return side === 'Long' ? (value >= MOMENTUM_NO_SELL ? 'good' : null) : value <= MOMENTUM_NO_BUY ? 'good' : null
 }
 
-// Trend entry filter -- explicit instruction (2026-10-02): the old 10-day
-// Trend Score (modules/derive.py's reconcile_trend, field `trend`, 0-100,
-// 100 = strongest supported uptrend) is back ONLY as a blocker, not scored:
-// "do not buy weak stocks, do not sell strong stocks" -- no new long at
-// trend < TREND_NO_BUY (25), no new short at trend > TREND_NO_SELL (75). Same rule
-// in modules/backtest.py, ib_server.py and portfolio_optimizer.py. Missing
-// trend never blocks.
-const TREND_NO_BUY = 25
-const TREND_NO_SELL = 75
+// Trend entry filter -- REMOVED as a gate, explicit instruction 2026-11-13:
+// the 12-week backtest showed the population this gate blocked (trend <
+// TREND_NO_BUY for a long, > TREND_NO_SELL for a short) returned AS WELL OR
+// BETTER than the population actually traded instead (long: blocked +0.27%
+// vs long_buy taken -0.06%; short: blocked +0.98% vs short_sell/strong_sell
+// taken +0.60%/+0.71%) -- the same shape of finding that already got
+// EPS-trend and sim_return removed from the short gate. Same removal in
+// modules/backtest.py, ib_server.py and portfolio_optimizer.py. TREND_NO_BUY/
+// TREND_NO_SELL and trendLine/trendZone below stay -- the Trend Score is
+// still shown on every card as an informational line, just not gating.
+// Kept as a function (always false) so every call site below stays
+// unchanged, same pattern as simReturnOkForShort's own removal.
+const TREND_NO_BUY = 20
+const TREND_NO_SELL = 80
 
-function trendBlocks(trend: number | null | undefined, side: 'Long' | 'Short'): boolean {
-  if (typeof trend !== 'number' || !Number.isFinite(trend)) return false
-  return side === 'Long' ? trend < TREND_NO_BUY : trend > TREND_NO_SELL
+function trendBlocks(_trend: number | null | undefined, _side: 'Long' | 'Short'): boolean {
+  return false
 }
 
 function trendZone(trend: number): string {
@@ -509,12 +579,46 @@ function trendLine(c: Candidate, side: 'Long' | 'Short'): RationaleLine | null {
   }
 }
 
+// Absolute short-side run-up guard REMOVED, explicit instruction
+// 2026-11-14 -- added 2026-10-29 after SGRY/VSAT both ran up hard in
+// absolute terms while trend's own cross-sectional percentile stayed
+// mid-pack, but subsequent backtesting (n=36 blocked) showed no real edge
+// over actually taking the short. Same removal in modules/backtest.py's
+// _short_run_up_blocks, modules/portfolio_optimizer.py's and ib_server.py's
+// own copies. Kept as a function (always false) so every call site below
+// stays unchanged, same pattern as trendBlocks' own removal.
+function shortRunUpBlocksEntry(_trendR10: number | null | undefined): boolean {
+  return false
+}
+
 function momentumLine(c: Candidate, side: 'Long' | 'Short'): RationaleLine | null {
   if (c.momentum === null || c.momentum === undefined) return null
   return {
     text: `Reversal ${c.momentum.toFixed(0)} (${momentumZone(c.momentum)})`,
     signal: momentumSignal(c.momentum, side),
     factor: 'momentum',
+  }
+}
+
+// Sector relative strength vs. market, 60 trading days trailing (modules/
+// derive.py's reconcile_sector_relative_strength) -- the sector's own
+// trailing return minus the equal-weighted market's, shared by every
+// ticker in that sector. CONTRARIAN (explicit instruction, 2026-10-24,
+// after a HAC-corrected/split-sample-robust backtest check: a sector that
+// outperformed the market over the trailing ~3 months tends to
+// underperform it over the following weeks, and vice versa) -- so a
+// sector that LAGGED the market (negative value) is bullish for a Long,
+// the opposite of a plain momentum read. Informational line + thumb only,
+// same as Reversal/Trend above -- no entry gate.
+function sectorRelStrengthLine(c: Candidate, side: 'Long' | 'Short'): RationaleLine | null {
+  const v = c.sectorRelStrength
+  if (typeof v !== 'number' || !Number.isFinite(v)) return null
+  // Contrarian: a Long wants a NEGATIVE value (good), a Short wants a POSITIVE one.
+  const signal: Signal = v === 0 ? null : side === 'Long' ? (v < 0 ? 'good' : 'bad') : v > 0 ? 'good' : 'bad'
+  return {
+    text: `Sector rel. strength ${fmtPct(v)}`,
+    signal,
+    factor: 'sectorRelStrength',
   }
 }
 
@@ -617,9 +721,11 @@ function shortInterestLine(c: Candidate, side: 'Long' | 'Short'): RationaleLine 
   const pct = effectiveShortPctOfFloat(c)
   if (pct === null || pct === undefined) return null
   const signal: Signal = pct > MAX_SHORT_INTEREST ? (side === 'Long' ? 'good' : 'bad') : null
-  // shortIntRank -- the same 4-leg blended rank (pctOfFloat/daysToCover/
-  // changePercent/shortVolumeRatio) AssetView.tsx's "Short Interest
-  // (blend)" stat and ScreenerView.tsx's own Subrank show -- appended
+  // shortIntRank -- the same 2-leg blended rank (pctOfFloat/changePercent
+  // -- shortVolumeRatio was split out into its own standalone factor,
+  // 2026-10-31, and daysToCover the same way, 2026-11-13) AssetView.tsx's
+  // "Short Interest (blend)" stat and ScreenerView.tsx's own Subrank
+  // show -- appended
   // alongside the raw pct-of-float figure rather than replacing it, same
   // "both numbers together" treatment as the Fwd PE line above.
   const rankSuffix = c.shortIntRank !== null && c.shortIntRank !== undefined ? ` (rank #${c.shortIntRank})` : ''
@@ -741,8 +847,9 @@ function rationaleLines(
 
   const revenueGrowth = revenueGrowthLine(c, side)
   if (revenueGrowth) lines.push(revenueGrowth)
-  const growthWarning = shortGrowthWarningLine(c, side)
-  if (growthWarning) lines.push(growthWarning)
+
+  const earningsGrowth = earningsGrowthLine(c, side)
+  if (earningsGrowth) lines.push(earningsGrowth)
 
   const fwdPeExp = fwdPeExpLine(c)
   if (fwdPeExp) lines.push(fwdPeExp)
@@ -751,6 +858,8 @@ function rationaleLines(
   if (momentum) lines.push(momentum)
   const trend = trendLine(c, side)
   if (trend) lines.push(trend)
+  const sectorRelStrength = sectorRelStrengthLine(c, side)
+  if (sectorRelStrength) lines.push(sectorRelStrength)
 
   // meanReversionLine dropped from the card rationale -- Reversal Score is
   // 0%-weighted in scoring.py (backwards on both long and short books per
@@ -774,11 +883,6 @@ function rationaleLines(
   // business is favorable whether the new idea is a Long or a Short.
   // Broad sector-group match is looser and stays neutral (no thumb).
   if (c.oppositeMatchLine) lines.push({ text: c.oppositeMatchLine, signal: c.oppositeMatchType === 'industry' ? 'good' : null })
-
-  // Same-industry, same-side concentration (explicit instruction) --
-  // always a thumb-down regardless of side, the mirror of the hedge line's
-  // always-thumb-up-when-industry treatment above.
-  if (c.concentrationLine) lines.push({ text: c.concentrationLine, signal: 'bad' })
 
   const news = c.news7d
   if (news && news.total > 0) {
@@ -916,12 +1020,41 @@ function groupRationaleLines(lines: RationaleLine[]): RationaleLine[][] {
   return lines.map((line) => [line])
 }
 
+// Single-light traffic-signal glyph -- explicit instruction, 2026-10-29:
+// a green light when the card cleared every entry gate, a yellow light
+// when a gate (run_up, reliable_beater, earnings, trend, ...) blocked it
+// -- sitting right of the thumbs-down count in ThumbCounts below, so the
+// gate status reads at a glance alongside the per-factor thumb tally.
+// Lucide has no literal traffic-light icon; CircleDot (a lit dot inside a
+// ring, the library's standard status-indicator glyph) is the closest
+// fit. An inline SVG was tried first and its yellow state didn't render
+// visibly distinct from green -- CircleDot picks up color the same way
+// ThumbsUp/ThumbsDown already do correctly on this same card, via plain
+// CSS color on the className, not an SVG fill attribute. `blocked`
+// undefined (CloseCard's held-position cards, which aren't an entry-gate
+// pass/fail at all) renders nothing, same "no clutter" rule ThumbIcon's
+// own null case follows.
+function SemaphoreIcon({ blocked }: { blocked: boolean }) {
+  const label = blocked
+    ? 'Blocked -- failed at least one entry gate (trend, run-up, earnings, reliable beater, low vol, ...), see the reasons below'
+    : 'Not blocked -- cleared every entry gate'
+  return (
+    <CircleDot
+      className={`recommendation-semaphore-icon ${blocked ? 'recommendation-semaphore-yellow' : 'recommendation-semaphore-green'}`}
+      size={13}
+      aria-label={label}
+      title={label}
+    />
+  )
+}
+
 // Right-aligned tally sitting above the rationale bullets -- explicit
 // instruction: a quick up/down count before scanning the individual
 // factor lines below. Renders nothing when neither count is nonzero
 // (same "no clutter on a non-discriminating card" reasoning ThumbIcon's
-// own null case follows).
-function ThumbCounts({ lines }: { lines: RationaleLine[] }) {
+// own null case follows). `blocked` (optional) renders the gate-status
+// SemaphoreIcon next to the thumbs-down count -- see that component.
+function ThumbCounts({ lines, blocked }: { lines: RationaleLine[]; blocked?: boolean }) {
   const up = lines.filter((l) => l.signal === 'good').length
   const down = lines.filter((l) => l.signal === 'bad').length
   if (!up && !down) return null
@@ -934,6 +1067,7 @@ function ThumbCounts({ lines }: { lines: RationaleLine[] }) {
       <span className="recommendation-thumb-count recommendation-thumb-bad">
         <ThumbsDown size={13} aria-label="Unfavorable count" />
         {down}
+        {blocked !== undefined && <SemaphoreIcon blocked={blocked} />}
       </span>
     </div>
   )
@@ -1088,6 +1222,13 @@ function PriceStat({
   const moveBlocks = side ? dailyMoveBlocks(move, side) : false
   const previousCloseDate = previousCloseInfo(dailyHistory3mo[c.ticker], monthlyHistory[c.ticker])?.date ?? null
   const previousCloseFresh = previousCloseDate !== null && previousCloseDate >= mostRecentCompletedTradingDay()
+  // 5-session and 30-session (trading days, not calendar days -- same
+  // convention fiveSessionReturn's own callers already use) close-to-close
+  // return, shown as two small badges right after today's daily move --
+  // explicit instruction, next to the existing daily %/sigma figures
+  // rather than a separate stat block.
+  const ret5 = nSessionReturn(dailyHistory3mo[c.ticker], monthlyHistory[c.ticker], 5)
+  const ret30 = nSessionReturn(dailyHistory3mo[c.ticker], monthlyHistory[c.ticker], 30)
   return (
     <div className="stat">
       <span className="n num price-cell">
@@ -1108,6 +1249,22 @@ function PriceStat({
             }`}
           >
             ({fmtSigma(move.z)})
+          </span>
+        )}
+        {ret5 !== null && (
+          <span
+            className={`move-period ${Math.abs(ret5) <= 0.005 ? 'perf-neutral' : ret5 >= 0 ? 'perf-pos' : 'perf-neg'}`}
+            title="Close-to-close return over the last 5 trading sessions"
+          >
+            5d {fmtPct(ret5)}
+          </span>
+        )}
+        {ret30 !== null && (
+          <span
+            className={`move-period ${Math.abs(ret30) <= 0.005 ? 'perf-neutral' : ret30 >= 0 ? 'perf-pos' : 'perf-neg'}`}
+            title="Close-to-close return over the last 30 trading sessions"
+          >
+            30d {fmtPct(ret30)}
           </span>
         )}
         <Flag
@@ -1153,6 +1310,7 @@ const RecommendationCard = memo(function RecommendationCard({
   monthlyHistory,
   side,
   now,
+  onOpenSizer,
 }: {
   c: RankedCandidate
   held: boolean
@@ -1161,6 +1319,13 @@ const RecommendationCard = memo(function RecommendationCard({
   monthlyHistory: HistoryByTicker
   side: 'Long' | 'Short'
   now: number
+  // Explicit instruction, 2026-10-20: clicking a card opens the position-
+  // sizer modal (current vs. with-this-position Expected Return/Vol/Sharpe).
+  // Always the SAME function reference (RecommendationsView passes its own
+  // setSizerCandidate state setter straight through, not a fresh closure per
+  // render) so this new prop can't defeat this card's own memo() the way a
+  // freshly-allocated inline arrow function would.
+  onOpenSizer: (candidate: SizerCandidate) => void
 }) {
   const lines = rationaleLines(c, side)
   const factors = useScoringFactors()
@@ -1168,6 +1333,8 @@ const RecommendationCard = memo(function RecommendationCard({
   if (earningsLine) lines.push(earningsLine)
   const earningsMomLine = earningsMomentumLine(c, side, dailyHistory3mo[c.ticker], monthlyHistory[c.ticker], now)
   if (earningsMomLine) lines.push(earningsMomLine)
+  const squeezeLine = squeezeRiskLine(c, side, dailyHistory3mo[c.ticker], monthlyHistory[c.ticker])
+  if (squeezeLine) lines.push(squeezeLine)
   // In the "2.5% portfolio" -- modules/backtest.py's RESTRICTED_PCT_2 cut,
   // see in25RestrictedPortfolio's own comment -- not the optimizer's
   // target_portfolio.json 30/30 picks this used to key off (explicit
@@ -1179,9 +1346,10 @@ const RecommendationCard = memo(function RecommendationCard({
   // comment for why it still wins over the plain -held brown when a card
   // happens to be both.
   const inTargetPortfolio = !!c.in25Portfolio
-  // c.blocked (explicit instruction, 2026-10-17): a Strong Buy/Strong Sell
-  // in the top/bottom 5% (longBlockedTop5/shortBlockedTop5 below) that
-  // still failed an opening gate, merged into Long/Short itself instead of
+  // c.blocked (explicit instruction, 2026-10-17, widened to every blocked
+  // Strong Buy/Strong Sell -- not just the top/bottom 5% -- 2026-10-28):
+  // a Strong Buy/Strong Sell (longBlockedMerged/shortBlockedMerged below)
+  // that failed an opening gate, merged into Long/Short itself instead of
   // only showing in the separate Long blocked/Short blocked tab. NOT held:
   // dark grey (recommendation-card-blocked-top5), a decisive "this would
   // be a pick but isn't live" read, distinct from the plain-navy blocked
@@ -1196,6 +1364,12 @@ const RecommendationCard = memo(function RecommendationCard({
   return (
     <div
       className={`asset-card recommendation-card${held ? ' recommendation-card-held-portfolio' : ''}${blockedNotHeld ? ' recommendation-card-blocked-top5' : ''}${inTargetPortfolio ? ' recommendation-card-target-portfolio' : ''}`}
+      role="button"
+      tabIndex={0}
+      onClick={() => onOpenSizer({ ticker: c.ticker, name: c.name, side })}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') onOpenSizer({ ticker: c.ticker, name: c.name, side })
+      }}
     >
       {c.blocked && (
         <span className="recommendation-card-blocked-mark" title="Blocked for a new entry -- see the reason below">
@@ -1209,6 +1383,7 @@ const RecommendationCard = memo(function RecommendationCard({
             target="_blank"
             rel="noopener noreferrer"
             className="ticker-link recommendation-ticker"
+            onClick={(e) => e.stopPropagation()}
           >
             {c.ticker}
           </a>
@@ -1233,7 +1408,7 @@ const RecommendationCard = memo(function RecommendationCard({
         </ul>
       )}
 
-      <ThumbCounts lines={lines} />
+      <ThumbCounts lines={lines} blocked={false} />
       <ul className="recommendation-rationale">
         {groupRationaleLines(lines).map((group, i) => (
           <li key={i}>
@@ -1267,6 +1442,7 @@ const CloseCard = memo(function CloseCard({
   monthlyHistory,
   goodSign,
   badSign,
+  onOpenSizer,
 }: {
   c: CloseRow
   live?: LiveTick
@@ -1274,6 +1450,8 @@ const CloseCard = memo(function CloseCard({
   monthlyHistory: HistoryByTicker
   goodSign?: boolean
   badSign?: boolean
+  // Stable reference -- see RecommendationCard's own comment on this prop.
+  onOpenSizer: (candidate: SizerCandidate) => void
 }) {
   const lines = rationaleLines(c, c.closeSide)
   const factors = useScoringFactors()
@@ -1288,6 +1466,12 @@ const CloseCard = memo(function CloseCard({
   return (
     <div
       className={`asset-card recommendation-card recommendation-card-held${goodSign ? ' recommendation-card-goodsign' : ''}${badSign ? ' recommendation-card-badsign' : ''}${inTargetPortfolio ? ' recommendation-card-target-portfolio' : ''}`}
+      role="button"
+      tabIndex={0}
+      onClick={() => onOpenSizer({ ticker: c.ticker, name: c.name, side: c.closeSide })}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') onOpenSizer({ ticker: c.ticker, name: c.name, side: c.closeSide })
+      }}
     >
       <div className="recommendation-card-header">
         <div>
@@ -1296,6 +1480,7 @@ const CloseCard = memo(function CloseCard({
             target="_blank"
             rel="noopener noreferrer"
             className="ticker-link recommendation-ticker"
+            onClick={(e) => e.stopPropagation()}
           >
             {c.ticker}
           </a>
@@ -1365,6 +1550,7 @@ const RejectedCard = memo(function RejectedCard({
   monthlyHistory,
   side,
   now,
+  onOpenSizer,
 }: {
   c: RejectedRow
   held: boolean
@@ -1373,6 +1559,8 @@ const RejectedCard = memo(function RejectedCard({
   monthlyHistory: HistoryByTicker
   side: 'Long' | 'Short'
   now: number
+  // Stable reference -- see RecommendationCard's own comment on this prop.
+  onOpenSizer: (candidate: SizerCandidate) => void
 }) {
   const lines = rationaleLines(c, side)
   const factors = useScoringFactors()
@@ -1380,9 +1568,17 @@ const RejectedCard = memo(function RejectedCard({
   if (earningsLine) lines.push(earningsLine)
   const earningsMomLine = earningsMomentumLine(c, side, dailyHistory3mo[c.ticker], monthlyHistory[c.ticker], now)
   if (earningsMomLine) lines.push(earningsMomLine)
+  const squeezeLine = squeezeRiskLine(c, side, dailyHistory3mo[c.ticker], monthlyHistory[c.ticker])
+  if (squeezeLine) lines.push(squeezeLine)
   return (
     <div
       className={`asset-card recommendation-card recommendation-card-blocked${held ? ' recommendation-card-held' : ''}`}
+      role="button"
+      tabIndex={0}
+      onClick={() => onOpenSizer({ ticker: c.ticker, name: c.name, side })}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') onOpenSizer({ ticker: c.ticker, name: c.name, side })
+      }}
     >
       <div className="recommendation-card-header">
         <div>
@@ -1391,6 +1587,7 @@ const RejectedCard = memo(function RejectedCard({
             target="_blank"
             rel="noopener noreferrer"
             className="ticker-link recommendation-ticker"
+            onClick={(e) => e.stopPropagation()}
           >
             {c.ticker}
           </a>
@@ -1413,7 +1610,7 @@ const RejectedCard = memo(function RejectedCard({
         ))}
       </ul>
 
-      <ThumbCounts lines={lines} />
+      <ThumbCounts lines={lines} blocked={true} />
       <ul className="recommendation-rationale">
         {groupRationaleLines(lines).map((group, i) => (
           <li key={i}>
@@ -1535,24 +1732,80 @@ const MOMENTUM_NO_BUY = 35
 const MOMENTUM_NO_SELL = 65
 const MOMENTUM_OVERBOUGHT = 80
 // Blocks a NEW entry (either side) with earnings due within
-// EARNINGS_BLOCK_DAYS calendar days -- explicit instruction after BBW
-// (-23% Strong Buy) and CRWD (-13.8% Strong Sell) both turned out to be
-// clean earnings-day gaps with no visible pre-earnings setup: neither the
+// EARNINGS_BLOCK_DAYS calendar days, OR already reported within the last
+// EARNINGS_BLOCK_DAYS_BACK days -- explicit instruction after BBW (-23%
+// Strong Buy) and CRWD (-13.8% Strong Sell) both turned out to be clean
+// earnings-day gaps with no visible pre-earnings setup: neither the
 // momentum/mean-reversion gates nor a price-run-up check (see
 // earningsMomentumCheck) could have caught either one, so the only
-// generalizable defense is not holding a binary event at all. 7 days --
-// explicit instruction, "exclude all the stocks reporting during the week
-// in object": not the 48-business-hour review window or the 3-day
-// "Reporting soon" window, both close-review/informational only. Matches
-// modules/backtest.py's own earnings-block window (that week's own entry-
-// to-exit span, also 7 days), so a backtest comparison is apples-to-apples
-// with what this actually excludes. Missing earningsTimestampStart does
-// NOT block (fail-open, same convention every other optional factor here
-// uses).
-const EARNINGS_BLOCK_DAYS = 7
+// generalizable defense is not holding a binary event at all. Not the
+// 48-business-hour review window or the 3-day "Reporting soon" window,
+// both close-review/informational only. Missing earningsTimestampStart
+// does NOT block (fail-open, same convention every other optional factor
+// here uses).
+//
+// The backward leg (EARNINGS_BLOCK_DAYS_BACK) added, explicit instruction
+// 2026-11-12 (CDNL: -60% the session after reporting, while the cached
+// screener row -- not yet refreshed past the report -- still showed
+// pre-earnings fundamentals and a Strong Buy): earningsTimestampStart is
+// yfinance's NEXT scheduled report date, which only advances once the
+// provider refreshes it, so right after the report actually happens but
+// before that refresh, the raw timestamp just reads as a date now in the
+// PAST rather than disappearing -- daysUntilEarnings' own "null if
+// already past" convention was swallowing exactly that case. 5/2 days --
+// explicit instruction, narrowed from the old forward-only 7 ("exclude
+// all the stocks reporting during the week in object").
+const EARNINGS_BLOCK_DAYS = 5
+const EARNINGS_BLOCK_DAYS_BACK = 2
+function daysSinceEarnings(earningsTimestampStart: number | null | undefined, now: number): number | null {
+  if (earningsTimestampStart === null || earningsTimestampStart === undefined) return null
+  const earningsMs = earningsTimestampStart * 1000
+  if (earningsMs > now) return null
+  return (now - earningsMs) / 86400000
+}
 function earningsBlocksEntry(earningsTimestampStart: number | null | undefined, now: number): boolean {
   const daysAway = daysUntilEarnings(earningsTimestampStart, now)
-  return daysAway !== null && daysAway <= EARNINGS_BLOCK_DAYS
+  if (daysAway !== null && daysAway <= EARNINGS_BLOCK_DAYS) return true
+  const daysSince = daysSinceEarnings(earningsTimestampStart, now)
+  return daysSince !== null && daysSince <= EARNINGS_BLOCK_DAYS_BACK
+}
+// Shared by both earningsSoon rationale lines below -- distinguishes an
+// upcoming report (still fmtEarningsDate-able) from one that already
+// happened but the screener row hasn't caught up to yet (CDNL's own
+// shape: the cached earningsTimestampStart still reads as a past date,
+// not yet advanced to the NEXT one by a provider refresh).
+function earningsBlockText(earningsTimestampStart: number | null | undefined, now: number): string {
+  const daysSince = daysSinceEarnings(earningsTimestampStart, now)
+  if (daysSince !== null && daysSince <= EARNINGS_BLOCK_DAYS_BACK) {
+    return `Reported earnings ${daysSince.toFixed(1)}d ago — within ${EARNINGS_BLOCK_DAYS_BACK} days, figures may not reflect it yet, no new entry.`
+  }
+  return `Reports earnings ${fmtEarningsDate(earningsTimestampStart as number)} — within ${EARNINGS_BLOCK_DAYS} days, no new entry.`
+}
+
+// Reliable-beater-into-earnings guard, short side only -- explicit
+// instruction, 2026-10-29, after this week's worst Strong-Sell losers
+// (VSAT, TXG, AEHR, AOSL, MRCY, PTCT among others) mostly shared a strong
+// earnings-beat track record (earningsSurpriseAvg) with a report due
+// soon. A binary risk gate rather than a score nudge -- earnings_surprise
+// is only a 2% scoring weight, easily outweighed by a strong bearish
+// signal elsewhere, which is exactly what happened this week. Long side
+// has no equivalent: a reliable beater reporting soon is a reason to
+// like a long, not avoid it. Missing earningsSurpriseAvg/
+// earningsTimestampStart never blocks. Same rule as modules/backtest.py's
+// _reliable_beater_blocks / modules/portfolio_optimizer.py's
+// _reliable_beater_blocks_entry / ib_server.py's
+// _rec_reliable_beater_blocks -- keep in sync.
+const RELIABLE_BEATER_SURPRISE_MIN = 0.05
+const RELIABLE_BEATER_WINDOW_BDAYS = 10
+function reliableBeaterBlocksEntry(
+  earningsSurpriseAvg: number | null | undefined,
+  earningsTimestampStart: number | null | undefined,
+  now: number
+): boolean {
+  if (typeof earningsSurpriseAvg !== 'number' || !Number.isFinite(earningsSurpriseAvg)) return false
+  if (earningsSurpriseAvg <= RELIABLE_BEATER_SURPRISE_MIN) return false
+  const daysAway = daysUntilEarnings(earningsTimestampStart, now)
+  return daysAway !== null && daysAway <= (RELIABLE_BEATER_WINDOW_BDAYS * 7) / 5
 }
 // No candidate-level gate is left on either side (Trend gate and the short
 // revenue-growth gate both removed) -- earningsBlocksEntry/lowVolBlocksEntry/
@@ -1591,30 +1844,21 @@ const MAX_SHORT_INTEREST = 0.2
 // thesis as crowding rises, rather than an all-or-nothing exclusion at
 // one threshold.
 
-// Never short high revenue growth -- explicit instruction: trailing AND
-// expected (Eulerpool) revenue growth BOTH above SHORT_GROWTH_CEILING must
-// never be shorted. Same rule in modules/backtest.py and portfolio_optimizer.py
-// (target portfolio). On THIS page: a Strong Sell
-// with BOTH above the ceiling (the thumb-down
-// case) is BLOCKED -- moved to Short blocked (shortGrowthBlocksEntry);
-// one with only ONE of the two above it stays in the Short tab, flagged by
-// the red shortGrowthWarningLine, so it can be checked by eye.
+// Never-short-high-growth gate REMOVED, explicit instruction 2026-11-14 --
+// modules/backtest.py already dropped this gate from the backtest itself
+// on 2026-11-04 after testing showed the blocked population had a
+// POSITIVE forward return (costing return, not protecting it -- same
+// shape of finding as sim_return's removal), but left it live here at the
+// time. Now removed here too, and from modules/portfolio_optimizer.py/
+// ib_server.py's own copies. The warning-only "⚠ >10%" tag folded into
+// revenueGrowthLine (see that function's own comment) is UNCHANGED --
+// still fires on one OR both legs above SHORT_GROWTH_CEILING, just never
+// blocks the entry anymore. Kept as a function (always false) so every
+// call site below stays unchanged, same pattern as this file's other
+// retired gates.
 const SHORT_GROWTH_CEILING = 0.1
-function shortGrowthBlocksEntry(c: Candidate): boolean {
-  const trailing = to_float_or_null(c.revenueGrowth)
-  const expected = to_float_or_null(c.eulerRevGrowth1y)
-  return trailing !== null && expected !== null && trailing > SHORT_GROWTH_CEILING && expected > SHORT_GROWTH_CEILING
-}
-function shortGrowthWarningLine(c: Candidate, side: 'Long' | 'Short'): RationaleLine | null {
-  if (side !== 'Short') return null
-  const trailing = to_float_or_null(c.revenueGrowth)
-  const expected = to_float_or_null(c.eulerRevGrowth1y)
-  const over = [trailing, expected].filter((g): g is number => g !== null && g > SHORT_GROWTH_CEILING)
-  if (over.length === 0) return null
-  return {
-    text: `Revenue growth above ${fmtPct(SHORT_GROWTH_CEILING)} on one measure (${fmtPct(trailing)} trailing, ${fmtPct(expected)} expected) — a warning only: it is shorted unless both are above.`,
-    signal: 'bad',
-  }
+function shortGrowthBlocksEntry(_c: Candidate): boolean {
+  return false
 }
 
 function to_float_or_null(v: number | null | undefined): number | null {
@@ -1720,8 +1964,11 @@ function fmtSigma(z: number): string {
 function simReturnOkForLong(simReturn: number | null | undefined): boolean {
   return simReturn === null || simReturn === undefined || simReturn >= 0
 }
-function simReturnOkForShort(simReturn: number | null | undefined): boolean {
-  return simReturn === null || simReturn === undefined || simReturn <= 0
+// Explicit instruction, 2026-11-09: no sim-return gate on shorts -- removed
+// the simReturn <= 0 block entirely. Kept as a function (always true) so
+// every call site below stays unchanged.
+function simReturnOkForShort(_simReturn: number | null | undefined): boolean {
+  return true
 }
 
 // The live mirror of modules/backtest.py's RESTRICTED_PCT_2 (0.025) --
@@ -1730,7 +1977,8 @@ function simReturnOkForShort(simReturn: number | null | undefined): boolean {
 // (dailyMoveBlocks/trendBlocks/earningsBlocksEntry/lowVolBlocksEntry/
 // simReturnOkFor*, plus the short-only growth gate) AND sits in the best/
 // worst 2.5% of the scored universe (scorePercentile, 0=best..100=worst,
-// same units backtest.py's pct uses *100) -- the live equivalent of
+// same units backtest.py's pct uses *100). No daily-move gate (removed,
+// user request 2026-10-21) -- the live equivalent of
 // backtest.py's long_strong_buy_restricted_2/short_strong_sell_restricted_2
 // groups, neither of which apply the sector/theme/style portfolio-limit
 // overlay either (that overlay only trims the simulated weekly return, not
@@ -1747,7 +1995,9 @@ function in25RestrictedPortfolio(
   screener:
     | {
         trend?: number | null
+        trendR10?: number | null
         earningsTimestampStart?: number | null
+        earningsSurpriseAvg?: number | null
         priceVolAnnualized?: number | null
         revenueGrowth?: number | null
         eulerRevGrowth1y?: number | null
@@ -1765,6 +2015,8 @@ function in25RestrictedPortfolio(
   }
   if (dailyMoveBlocks(dailyMove, side)) return false
   if (trendBlocks(screener?.trend, side)) return false
+  if (side === 'Short' && shortRunUpBlocksEntry(screener?.trendR10)) return false
+  if (side === 'Short' && reliableBeaterBlocksEntry(screener?.earningsSurpriseAvg, screener?.earningsTimestampStart, now)) return false
   if (earningsBlocksEntry(screener?.earningsTimestampStart, now)) return false
   if (lowVolBlocksEntry(screener?.priceVolAnnualized)) return false
   if (side === 'Short' && shortGrowthBlocksEntry({ revenueGrowth: screener?.revenueGrowth, eulerRevGrowth1y: screener?.eulerRevGrowth1y } as Candidate)) return false
@@ -1869,24 +2121,32 @@ function daysUntilEarnings(earningsTimestampStart: number | null | undefined, no
   return (earningsMs - now) / 86400000
 }
 
-// Close-to-close return from 5 trading sessions ago to the latest bar,
+// Close-to-close return from `n` trading sessions ago to the latest bar,
 // using IB's daily 3-month history (falling back to the monthly series
 // the same way previousClose/computeMoveSignal already do elsewhere in
 // this file) -- deliberately NOT the hourly file: a plain multi-day price
 // change is exactly the number the MFI-based earningsMsi washes out (see
-// this function's own caller), so this reads the daily closes directly
+// fiveSessionReturn's own caller), so this reads the daily closes directly
 // instead of re-deriving another flow indicator.
+function nSessionReturn(
+  dailyHistory3mo: { date: string; close: number }[] | undefined,
+  monthlyHistory: { date: string; close: number }[] | undefined,
+  n: number
+): number | null {
+  const series = dailyHistory3mo && dailyHistory3mo.length ? dailyHistory3mo : monthlyHistory
+  if (!series || series.length < n + 1) return null
+  const sorted = [...series].sort((a, b) => a.date.localeCompare(b.date))
+  const last = sorted[sorted.length - 1]
+  const prior = sorted[sorted.length - 1 - n]
+  if (!last || !prior || !prior.close) return null
+  return last.close / prior.close - 1
+}
+
 function fiveSessionReturn(
   dailyHistory3mo: { date: string; close: number }[] | undefined,
   monthlyHistory: { date: string; close: number }[] | undefined
 ): number | null {
-  const series = dailyHistory3mo && dailyHistory3mo.length ? dailyHistory3mo : monthlyHistory
-  if (!series || series.length < 6) return null
-  const sorted = [...series].sort((a, b) => a.date.localeCompare(b.date))
-  const last = sorted[sorted.length - 1]
-  const prior = sorted[sorted.length - 6]
-  if (!last || !prior || !prior.close) return null
-  return last.close / prior.close - 1
+  return nSessionReturn(dailyHistory3mo, monthlyHistory, 5)
 }
 
 // {daysAway, ret5, adverse, favorable} or null when earnings isn't within
@@ -1931,6 +2191,44 @@ function earningsMomentumLine(
       adverse ? ', already moving against the thesis (squeeze/gap risk)' : ''
     }.`,
     signal: check.adverse ? 'bad' : check.favorable ? 'good' : null,
+  }
+}
+
+// Informational warning only, Long side only (explicit instruction,
+// 2026-11-13) -- "avoid buying on a short squeeze". Backtested against
+// the 12 weeks since 2026-08-22 before building this: a heavily-shorted
+// name that just popped hard is a materially higher-variance population
+// (it caught ZVRA, URGN, BCRX, CRGY, NUTX, BFH, ALB among others) but its
+// AVERAGE return wasn't negative -- when the move is real it keeps
+// running, when it's pure short covering it round-trips. That's a reason
+// to flag it for a second look, not to gate it outright the way
+// reliable_beater (genuinely negative-EV on backtest) is gated -- see
+// this file's own earningsBlocksEntry-area comments for that distinction.
+// SQUEEZE_SHORT_PCT_MIN/SQUEEZE_DAYS_TO_COVER_MIN/SQUEEZE_POP_MIN mirror
+// the thresholds that backtest check used (spf>=8%, dtc>=4, a >=8% pop
+// over the last 5 sessions as the live, continuously-updating analog of
+// the backtest's week-over-week entryTiming swing, which isn't available
+// live since this page has no stored history of its own prior-week
+// screener values).
+const SQUEEZE_SHORT_PCT_MIN = 0.08
+const SQUEEZE_DAYS_TO_COVER_MIN = 4
+const SQUEEZE_POP_MIN = 0.08
+function squeezeRiskLine(
+  c: Candidate,
+  side: 'Long' | 'Short',
+  dailyHistory3mo: { date: string; close: number }[] | undefined,
+  monthlyHistory: { date: string; close: number }[] | undefined
+): RationaleLine | null {
+  if (side !== 'Long') return null
+  const spf = effectiveShortPctOfFloat(c)
+  const dtc = c.shortDaysToCover
+  if (spf === null || spf === undefined || spf < SQUEEZE_SHORT_PCT_MIN) return null
+  if (dtc === null || dtc === undefined || dtc < SQUEEZE_DAYS_TO_COVER_MIN) return null
+  const ret5 = fiveSessionReturn(dailyHistory3mo, monthlyHistory)
+  if (ret5 === null || ret5 < SQUEEZE_POP_MIN) return null
+  return {
+    text: `Up ${fmtPct(ret5)} over the last 5 sessions with ${fmtPct(spf)} of float short and ${dtc.toFixed(1)}d to cover — this move may be short covering, not demand. Squeeze risk.`,
+    signal: 'bad',
   }
 }
 
@@ -2036,7 +2334,7 @@ function buildCloseReasons({ shares, c, now }: { shares: number; c: Candidate; n
   if (isLong && c?.revenueGrowth !== null && c?.revenueGrowth !== undefined && c.revenueGrowth < 0) {
     reasons.push({
       type: 'revenue-growth',
-      text: `Revenue growth has turned negative (${fmtPct(c.revenueGrowth)}) — consider closing.`,
+      text: `Rev growth has turned negative (${fmtPct(c.revenueGrowth)}) — consider closing.`,
     })
   }
 
@@ -2100,11 +2398,18 @@ function buildRejectionReasons({
   tickerScreener,
   now,
   dailyMove,
+  held,
 }: {
   c: Candidate
   tickerScreener: ScreenerByTicker
   now: number
   dailyMove?: DailyMove | null
+  // Explicit instruction, 2026-10-20: a position already held shouldn't carry
+  // the daily-move gate's Blocked tag at all -- see the matching exemption in
+  // the longs/shorts filters below (this just keeps the separate Long
+  // blocked/Short blocked tab and longBlockedMerged merge-in from re-adding it
+  // back via their own independent gate re-check).
+  held?: boolean
 }): Reason[] {
   const reasons: Reason[] = []
   const screenerRow = tickerScreener[c.ticker]
@@ -2119,7 +2424,7 @@ function buildRejectionReasons({
         text: `Trend is ${(c.trend as number).toFixed(0)}, in the weakest ${TREND_NO_BUY}% (< ${TREND_NO_BUY}) — don't buy weak stocks.`,
       })
     }
-    if (dailyMove && dailyMoveBlocks(dailyMove, 'Long')) {
+    if (!held && dailyMove && dailyMoveBlocks(dailyMove, 'Long')) {
       reasons.push({
         type: 'daily-move',
         text: `${dailyMove.live ? 'Today' : 'Last session'} ${fmtPct(dailyMove.move)} (${fmtSigma(dailyMove.z)}) — above +1σ of its 3-month daily moves, next-day pullback risk, no new long.`,
@@ -2128,7 +2433,7 @@ function buildRejectionReasons({
     if (earningsSoon) {
       reasons.push({
         type: 'earnings',
-        text: `Reports earnings ${fmtEarningsDate(earningsTs as number)} — within ${EARNINGS_BLOCK_DAYS} days, no new entry.`,
+        text: earningsBlockText(earningsTs, now),
       })
     }
     if (!simReturnOkForLong(c.simReturn)) {
@@ -2155,7 +2460,19 @@ function buildRejectionReasons({
         text: `Trend is ${(c.trend as number).toFixed(0)}, in the strongest ${100 - TREND_NO_SELL}% (> ${TREND_NO_SELL}) — don't sell strong stocks.`,
       })
     }
-    if (dailyMove && dailyMoveBlocks(dailyMove, 'Short')) {
+    if (shortRunUpBlocksEntry(c.trendR10)) {
+      reasons.push({
+        type: 'run-up',
+        text: `Up ${fmtPct(c.trendR10 as number)} over the last 10 trading days in absolute terms — too strong to short, regardless of its cross-sectional Trend rank.`,
+      })
+    }
+    if (reliableBeaterBlocksEntry(c.earningsSurpriseAvg, earningsTs, now)) {
+      reasons.push({
+        type: 'reliable-beater',
+        text: `Beats earnings by ${fmtPct(c.earningsSurpriseAvg as number)} avg, reporting ${fmtEarningsDate(earningsTs as number)} — too close to a likely beat to hold a new short.`,
+      })
+    }
+    if (!held && dailyMove && dailyMoveBlocks(dailyMove, 'Short')) {
       reasons.push({
         type: 'daily-move',
         text: `${dailyMove.live ? 'Today' : 'Last session'} ${fmtPct(dailyMove.move)} (${fmtSigma(dailyMove.z)}) — below -1σ of its 3-month daily moves, next-day bounce risk, no new short.`,
@@ -2164,7 +2481,7 @@ function buildRejectionReasons({
     if (earningsSoon) {
       reasons.push({
         type: 'earnings',
-        text: `Reports earnings ${fmtEarningsDate(earningsTs as number)} — within ${EARNINGS_BLOCK_DAYS} days, no new entry.`,
+        text: earningsBlockText(earningsTs, now),
       })
     }
     if (!simReturnOkForShort(c.simReturn)) {
@@ -2185,7 +2502,7 @@ function buildRejectionReasons({
     if (shortGrowthBlocksEntry(c)) {
       reasons.push({
         type: 'growth',
-        text: `Revenue growth ${fmtPct(c.revenueGrowth)} and expected ${fmtPct(c.eulerRevGrowth1y)} — both above ${fmtPct(SHORT_GROWTH_CEILING)}, too strong to short.`,
+        text: `Rev growth ${fmtPct(c.revenueGrowth)} and expected ${fmtPct(c.eulerRevGrowth1y)} — both above ${fmtPct(SHORT_GROWTH_CEILING)}, too strong to short.`,
       })
     }
     // shortInterestBlocksEntry gate removed -- explicit instruction, see
@@ -2207,17 +2524,17 @@ function buildRejectionReasons({
 // corresponding filter/reason function changes.
 const LONG_RULES = [
   { label: 'Rating', note: 'Strong Buy.' },
-  {
-    label: 'Trend',
-    note: `Blocked when the 10-day Trend Score is < ${TREND_NO_BUY} (weakest ${TREND_NO_BUY}% of the universe) — don't buy weak stocks. A filter only, not part of the score. Unknown Trend not excluded.`,
-  },
+  // Trend (trendBlocks) removed as a gate -- explicit instruction
+  // 2026-11-13, backtest showed the blocked population returned as well
+  // or better than what was actually traded (see trendBlocks' own
+  // comment). Still shown informationally on every card (trendLine).
   {
     label: 'Daily move',
-    note: `Blocked when today's move is above +${DAILY_MOVE_GATE_SD}σ of the stock's own daily moves over the last 3 months — a big up day tends to give some back the next day. Live during the session (IB price vs. yesterday's close), otherwise the last completed session. Unknown not excluded.`,
+    note: `Blocked when today's move is above +${DAILY_MOVE_GATE_SD}σ of the stock's own daily moves over the last 3 months — a big up day tends to give some back the next day. Live during the session (IB price vs. yesterday's close), otherwise the last completed session. Unknown not excluded. Exempt for a position you already hold -- this is a fresh-entry gate, not a reason to flag an existing one. Live-only (RecommendationsView.tsx/ib_server.py/portfolio_optimizer.py) -- not applied in the backtest.`,
   },
   {
     label: 'Earnings',
-    note: `Blocked when earnings are due within ${EARNINGS_BLOCK_DAYS} days — no new entry into a binary event, regardless of thesis. Unknown earnings date not excluded.`,
+    note: `Blocked when earnings are due within ${EARNINGS_BLOCK_DAYS} days, or already reported within the last ${EARNINGS_BLOCK_DAYS_BACK} days (figures may not reflect it yet) — no new entry into a binary event, regardless of thesis. Unknown earnings date not excluded.`,
   },
   {
     label: 'Sim return',
@@ -2239,21 +2556,20 @@ const LONG_RULES = [
 
 const SHORT_RULES = [
   { label: 'Rating', note: 'Strong Sell.' },
-  {
-    label: 'Trend',
-    note: `Blocked when the 10-day Trend Score is > ${TREND_NO_SELL} (strongest ${100 - TREND_NO_SELL}% of the universe) — don't sell strong stocks. A filter only, not part of the score. Unknown Trend not excluded.`,
-  },
-  {
-    label: 'Revenue growth',
-    note: `Blocked when BOTH trailing and expected (Eulerpool) revenue growth are above ${fmtPct(SHORT_GROWTH_CEILING)}. If only one of the two is above it, the name stays here with a red warning line and is still included in the backtest and target portfolio.`,
-  },
+  // Trend (trendBlocks) removed as a gate -- see LONG_RULES' own comment.
   {
     label: 'Daily move',
-    note: `Blocked when today's move is below -${DAILY_MOVE_GATE_SD}σ of the stock's own daily moves over the last 3 months — a big down day tends to bounce the next day. Live during the session (IB price vs. yesterday's close), otherwise the last completed session. Unknown not excluded.`,
+    note: `Blocked when today's move is below -${DAILY_MOVE_GATE_SD}σ of the stock's own daily moves over the last 3 months — a big down day tends to bounce the next day. Live during the session (IB price vs. yesterday's close), otherwise the last completed session. Unknown not excluded. Exempt for a position you already hold -- this is a fresh-entry gate, not a reason to flag an existing one. Live-only (RecommendationsView.tsx/ib_server.py/portfolio_optimizer.py) -- not applied in the backtest.`,
   },
+  // Revenue growth (shortGrowthBlocksEntry) removed as a gate -- explicit
+  // instruction 2026-11-14, after modules/backtest.py's own removal
+  // (2026-11-04) found the blocked population had a POSITIVE forward
+  // return. A warning-only "⚠ >10%" tag still shows on the Revenue growth
+  // line for one OR both legs above SHORT_GROWTH_CEILING (see
+  // revenueGrowthLine's own comment); it just never blocks the entry.
   {
     label: 'Earnings',
-    note: `Blocked when earnings are due within ${EARNINGS_BLOCK_DAYS} days — no new entry into a binary event, regardless of thesis. Unknown earnings date not excluded.`,
+    note: `Blocked when earnings are due within ${EARNINGS_BLOCK_DAYS} days, or already reported within the last ${EARNINGS_BLOCK_DAYS_BACK} days (figures may not reflect it yet) — no new entry into a binary event, regardless of thesis. Unknown earnings date not excluded.`,
   },
   {
     label: 'Sim return',
@@ -2289,11 +2605,7 @@ const CLOSE_RULES = [
     note: `Still rated Buy/Sell, but the composite score is within ${SCORE_BOUNDARY_MARGIN} points of the Hold boundary — conviction fading before the rating itself flips.`,
   },
   {
-    label: 'Trend blocker',
-    note: `Held long with a Trend Score < ${TREND_NO_BUY} (weakest ${TREND_NO_BUY}%), or held short with a Trend Score > ${TREND_NO_SELL} (strongest ${100 - TREND_NO_SELL}%) — the same blocker shown on blocked Long/Short ideas.`,
-  },
-  {
-    label: 'Revenue growth negative',
+    label: 'Rev growth negative',
     note: 'Long only — trailing revenue growth has turned negative.',
   },
   {
@@ -2357,11 +2669,283 @@ function RulesInfo({
   )
 }
 
+// Position-sizer modal (explicit instruction, 2026-10-20): click any card in
+// Long/Short/Portfolio/blocked to see the account's current Expected
+// Return/Volatility/Sharpe, plus what those three become with a hypothetical
+// quantity of this ticker added on the card's own side (long card -> added
+// long shares, short card -> added short shares). Same three-stat formula
+// PositionsView.tsx's own "Expected Portfolio Performance" masthead uses
+// (Σ forecastReturn × signed $ value / NetLiquidation for the return; the
+// $-P&L-variance decomposition portfolioVolatilityDecomposition uses for the
+// vol, annualized × √252; Sharpe = (return - RF) / vol) -- duplicated here
+// rather than imported, this project's existing convention for logic shared
+// across pages (see previousClose's own comment on this file's duplication
+// convention) since PositionsView's version is entangled with that page's
+// own richer PositionRow/TickerFactors shape this page has no use for.
+const SIZER_RF = 0
+const TRADING_DAYS_PER_YEAR = 252
+
+interface SizerCandidate {
+  ticker: string
+  name?: string | null
+  side: 'Long' | 'Short'
+}
+
+function fmtMoney(v: number | null): string {
+  if (v === null) return '—'
+  return '$' + v.toLocaleString(undefined, { maximumFractionDigits: 0 })
+}
+
+// Same "no normal-distribution shortcut" magnitude-only formatter
+// PositionsView.tsx's own fmtVol uses.
+function fmtVol(v: number | null): string {
+  if (v === null) return '—'
+  return (v * 100).toFixed(2) + '%'
+}
+
+// Live price if the SSE stream has ticked this ticker, else the most recent
+// historical close (IB's own 3-month daily bars preferred, yfinance's
+// monthly series as the fallback) -- same precedence previousClose/PriceStat
+// already use elsewhere on this page, just without the "yesterday only"
+// restriction (today's own close/live tick is exactly what a NEW position
+// would actually fill at).
+function sizerPrice(
+  ticker: string,
+  livePrices: LivePricesByTicker,
+  dailyHistory3mo: HistoryByTicker,
+  monthlyHistory: HistoryByTicker
+): number | null {
+  const live = livePrices[ticker]?.last
+  if (typeof live === 'number' && live > 0) return live
+  const daily = dailyHistory3mo[ticker]
+  if (daily && daily.length) return daily[daily.length - 1].close
+  const monthly = monthlyHistory[ticker]
+  if (monthly && monthly.length) return monthly[monthly.length - 1].close
+  return null
+}
+
+// Portfolio $ volatility of a hypothetical book -- the SAME "price today's
+// exact share counts against each ticker's historical daily closes, then
+// take the stdev of the resulting day-to-day $ change" method
+// portfolioVolatilityDecomposition (PositionsView.tsx) uses, trimmed down to
+// just the volDollar result (no per-position cvol/VaR breakdown -- this
+// modal only shows the headline three stats). A ticker missing price
+// history entirely is left out of the simulation rather than treated as
+// flat, same "no data, no line" convention.
+function sizerVolDollar(
+  rows: { ticker: string; shares: number }[],
+  dailyHistory3mo: HistoryByTicker,
+  monthlyHistory: HistoryByTicker
+): number | null {
+  const priced: { shares: number; byDate: Map<string, number> }[] = []
+  for (const r of rows) {
+    if (!r.shares) continue
+    const series = dailyHistory3mo[r.ticker] || monthlyHistory[r.ticker]
+    if (!series || series.length < 6) continue
+    priced.push({ shares: r.shares, byDate: new Map(series.map((p) => [p.date.slice(0, 10), p.close])) })
+  }
+  if (priced.length === 0) return null
+  let commonDates = new Set(priced[0].byDate.keys())
+  for (const p of priced.slice(1)) {
+    commonDates = new Set([...commonDates].filter((d) => p.byDate.has(d)))
+  }
+  const sortedDates = [...commonDates].sort()
+  if (sortedDates.length < 6) return null
+  const portfolioValues = sortedDates.map((date) =>
+    priced.reduce((sum, p) => sum + p.shares * (p.byDate.get(date) as number), 0)
+  )
+  const dPortfolio: number[] = []
+  for (let i = 1; i < portfolioValues.length; i++) dPortfolio.push(portfolioValues[i] - portfolioValues[i - 1])
+  if (dPortfolio.length < 5) return null
+  const mean = dPortfolio.reduce((a, b) => a + b, 0) / dPortfolio.length
+  const variance = dPortfolio.reduce((a, b) => a + (b - mean) ** 2, 0) / (dPortfolio.length - 1)
+  return Math.sqrt(variance)
+}
+
+interface SizerStats {
+  expectedReturn: number | null
+  annualizedVolPct: number | null
+  sharpe: number | null
+  coveredValue: number
+}
+
+function sizerStats(
+  rows: { ticker: string; shares: number }[],
+  tickerForecast: Record<string, number | null>,
+  livePrices: LivePricesByTicker,
+  dailyHistory3mo: HistoryByTicker,
+  monthlyHistory: HistoryByTicker,
+  netLiq: number | null
+): SizerStats {
+  let weightedReturn = 0
+  let covered = 0
+  for (const r of rows) {
+    if (!r.shares) continue
+    const price = sizerPrice(r.ticker, livePrices, dailyHistory3mo, monthlyHistory)
+    if (price === null) continue
+    const value = r.shares * price // already signed: shares>=0 -> long $, <0 -> short $
+    const fr = tickerForecast[r.ticker]
+    if (fr === null || fr === undefined) continue
+    weightedReturn += fr * value
+    covered += Math.abs(value)
+  }
+  const expectedReturn = netLiq ? weightedReturn / netLiq : null
+  const volDollar = sizerVolDollar(rows, dailyHistory3mo, monthlyHistory)
+  const annualizedVolPct = volDollar !== null && netLiq ? (volDollar / netLiq) * Math.sqrt(TRADING_DAYS_PER_YEAR) : null
+  const sharpe = expectedReturn !== null && annualizedVolPct ? (expectedReturn - SIZER_RF) / annualizedVolPct : null
+  return { expectedReturn, annualizedVolPct, sharpe, coveredValue: covered }
+}
+
+function PositionSizerModal({
+  candidate,
+  onClose,
+  positions,
+  cashTickers,
+  tickerForecast,
+  livePrices,
+  dailyHistory3mo,
+  monthlyHistory,
+  netLiq,
+}: {
+  candidate: SizerCandidate
+  onClose: () => void
+  positions: PositionsByTicker
+  cashTickers: Set<string>
+  tickerForecast: Record<string, number | null>
+  livePrices: LivePricesByTicker
+  dailyHistory3mo: HistoryByTicker
+  monthlyHistory: HistoryByTicker
+  netLiq: number | null
+}) {
+  const [qty, setQty] = useState('')
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') onClose()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [onClose])
+
+  const currentRows = useMemo(
+    () =>
+      Object.entries(positions)
+        .filter(([t, p]) => !cashTickers.has(t) && (p?.shares ?? 0) !== 0)
+        .map(([t, p]) => ({ ticker: t, shares: p?.shares ?? 0 })),
+    [positions, cashTickers]
+  )
+
+  const current = useMemo(
+    () => sizerStats(currentRows, tickerForecast, livePrices, dailyHistory3mo, monthlyHistory, netLiq),
+    [currentRows, tickerForecast, livePrices, dailyHistory3mo, monthlyHistory, netLiq]
+  )
+
+  const price = sizerPrice(candidate.ticker, livePrices, dailyHistory3mo, monthlyHistory)
+  const qtyNum = Number(qty)
+  // Explicit fix: this used to require qtyNum > 0, so typing a NEGATIVE
+  // quantity (to simulate trimming/reducing an existing position in this
+  // direction, rather than adding to it) silently did nothing -- the input
+  // also blocked it outright via min="0". Any nonzero quantity is valid now;
+  // its sign flips what "Add long/short shares" actually does (negative =
+  // reduce that side's exposure by this many shares instead of adding to
+  // it), same convention IB order tickets use for a sell order.
+  const hasQty = qty.trim() !== '' && Number.isFinite(qtyNum) && qtyNum !== 0
+  const delta = hasQty ? (candidate.side === 'Long' ? qtyNum : -qtyNum) : 0
+
+  const updated = useMemo(() => {
+    if (!hasQty) return null
+    const byTicker = new Map(currentRows.map((r) => [r.ticker, r.shares]))
+    byTicker.set(candidate.ticker, (byTicker.get(candidate.ticker) ?? 0) + delta)
+    const rows = [...byTicker.entries()].map(([ticker, shares]) => ({ ticker, shares }))
+    return sizerStats(rows, tickerForecast, livePrices, dailyHistory3mo, monthlyHistory, netLiq)
+  }, [hasQty, currentRows, candidate.ticker, delta, tickerForecast, livePrices, dailyHistory3mo, monthlyHistory, netLiq])
+
+  const addedValue = hasQty && price !== null ? delta * price : null
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2>
+            {candidate.ticker} {candidate.name && <span className="modal-subtitle">{candidate.name}</span>}
+          </h2>
+          <button type="button" className="modal-close" onClick={onClose} aria-label="Close">
+            <X size={18} />
+          </button>
+        </div>
+        <div className="modal-body">
+          {!netLiq && (
+            <p className="sizer-note">
+              No live account data yet (IB Gateway stream not connected) — these stats need NetLiquidation and current
+              positions, so they can't be computed right now.
+            </p>
+          )}
+          <table className="sizer-stats-table">
+            <thead>
+              <tr>
+                <th />
+                <th className="num">Current portfolio</th>
+                <th className="num">With this position</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Expected return</td>
+                <td className="num">{fmtPct(current.expectedReturn)}</td>
+                <td className="num">{updated ? fmtPct(updated.expectedReturn) : '—'}</td>
+              </tr>
+              <tr>
+                <td>Volatility</td>
+                <td className="num">{fmtVol(current.annualizedVolPct)}</td>
+                <td className="num">{updated ? fmtVol(updated.annualizedVolPct) : '—'}</td>
+              </tr>
+              <tr>
+                <td>Sharpe</td>
+                <td className="num">{current.sharpe !== null ? current.sharpe.toFixed(2) : '—'}</td>
+                <td className="num">{updated && updated.sharpe !== null ? updated.sharpe.toFixed(2) : '—'}</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <div className="sizer-input-row">
+            <label htmlFor="sizer-qty">
+              {candidate.side === 'Long' ? 'Long' : 'Short'} shares of {candidate.ticker} to add (negative to reduce)
+              {price !== null && <span className="sizer-price"> @ {fmtMoney(price)}</span>}
+            </label>
+            <input
+              id="sizer-qty"
+              type="number"
+              inputMode="decimal"
+              step="1"
+              value={qty}
+              onChange={(e) => setQty(e.target.value)}
+              placeholder="Quantity"
+              autoFocus
+            />
+          </div>
+          {addedValue !== null && (
+            <p className="sizer-added-value">
+              {qtyNum > 0 ? 'Adds' : 'Reduces by'} {fmtMoney(Math.abs(addedValue))}{' '}
+              {candidate.side === 'Long' ? 'long' : 'short'}
+              {netLiq ? ` (${fmtPct(Math.abs(addedValue) / netLiq)} of NetLiq)` : ''}.
+            </p>
+          )}
+          {price === null && <p className="sizer-note">No price available for {candidate.ticker} yet.</p>}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export default function RecommendationsView() {
   const [data, setData] = useState<RecommendationsData | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [positions, setPositions] = useState<PositionsByTicker>({})
   const [livePrices, setLivePrices] = useState<LivePricesByTicker>({})
+  // Account snapshot (NetLiquidation) for the position-sizer modal's
+  // Expected Return/Sharpe math -- same one-shot SSE snapshot as
+  // positions/livePrices above (see that effect's own comment).
+  const [account, setAccount] = useState<Record<string, number>>({})
   const [dailyHistory3mo, setDailyHistory3mo] = useState<HistoryByTicker>({})
   const [monthlyHistory, setMonthlyHistory] = useState<HistoryByTicker>({})
   const [tickerSector, setTickerSector] = useState<Record<string, string | null>>({})
@@ -2421,32 +3005,58 @@ export default function RecommendationsView() {
   const [activeSection, setActiveSection] = useState<'toClose' | 'long' | 'short' | 'longBlocked' | 'shortBlocked' | 'industry'>(
     'toClose'
   )
-  // Live instant for the earnings-within-EARNINGS_BLOCK_DAYS close-review
-  // check below -- same ticking clock PeTable.jsx/Asset.jsx already use for
-  // earningsUrgencyClass, so a position due to report doesn't need a full
-  // data refresh for that flag to age in as the actual moment approaches.
-  const now = useNowTick()
-  // Live daily-move z per candidate, refreshed on the minute tick (not on
-  // every price tick -- the Long/Short pools below depend on it), reading
-  // the latest livePrices through a ref.
-  const livePricesRef = useRef(livePrices)
-  livePricesRef.current = livePrices
+  // Position-sizer modal state -- see PositionSizerModal's own comment.
+  // null = closed. Passed down to every card as the STABLE setSizerCandidate
+  // reference itself (never a fresh per-render closure), so adding this
+  // doesn't defeat RecommendationCard/CloseCard/RejectedCard's own memo().
+  const [sizerCandidate, setSizerCandidate] = useState<SizerCandidate | null>(null)
+  // Explicit instruction: this page must stay fully STATIC while mounted --
+  // no re-render from the clock or the live price stream while the user is
+  // sitting on it, only a fresh read the next time the page itself mounts
+  // (tab away and back). So, unlike every other ticking-clock consumer in
+  // this app (PeTable.jsx/Asset.jsx's earningsUrgencyClass, which DO want
+  // the live instant), `now` here is captured ONCE at mount, not
+  // useNowTick()'s usual re-rendering interval.
+  const [now] = useState(() => Date.now())
+  // Live daily-move z per candidate. Explicit instruction (2026-10-20): this
+  // page no longer ticks at all -- livePrices is now a ONE-SHOT snapshot
+  // (seeded once from the first SSE message, then frozen; see the
+  // EventSource effect below), not a value that updates several times a
+  // second the way it used to, so depending on it directly (rather than the
+  // old livePricesRef+`now`-gated indirection, which existed only to avoid
+  // recomputing this on every SSE message) is correct again: it only
+  // changes once, so this recomputes once after that snapshot arrives and
+  // then stays put. The ref indirection, left in place after `now` was
+  // frozen at mount, silently broke this -- it made the memo compute
+  // exactly once, before the snapshot had even arrived, and then never
+  // again.
   const moveByTicker: Record<string, DailyMove | null> = useMemo(() => {
     const out: Record<string, DailyMove | null> = {}
     for (const c of data?.candidates ?? []) {
       const sc = tickerScreener[c.ticker]
-      out[c.ticker] = dailyMoveOf(dailyHistory3mo[c.ticker], livePricesRef.current[c.ticker], sc?.dailyMove, sc?.dailyMoveZ)
+      out[c.ticker] = dailyMoveOf(dailyHistory3mo[c.ticker], livePrices[c.ticker], sc?.dailyMove, sc?.dailyMoveZ)
     }
     return out
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, dailyHistory3mo, tickerScreener, now])
+  }, [data, dailyHistory3mo, tickerScreener, livePrices])
 
   useEffect(() => {
+    // Explicit instruction: this page is STATIC while mounted -- no
+    // re-renders from the live price stream while the user is sitting on
+    // it, only a single snapshot taken at mount time. One EventSource
+    // message (the FIRST) seeds livePrices/positions once; every message
+    // after that is dropped on the floor rather than calling setState, so
+    // the page never repaints itself out from under the user. Navigating
+    // away and back remounts this effect and takes a fresh snapshot.
+    let seeded = false
     const source = new EventSource(IB_STREAM_URL)
     source.onmessage = (e) => {
-      const { prices, positions: pos } = JSON.parse(e.data)
+      if (seeded) return
+      seeded = true
+      const { prices, positions: pos, account: acc } = JSON.parse(e.data)
       setLivePrices(prices || {})
       setPositions(pos || {})
+      setAccount(acc || {})
+      source.close()
     }
     source.onerror = () => {}
     return () => source.close()
@@ -2494,7 +3104,7 @@ export default function RecommendationsView() {
       .then((r) => (r.ok ? r.text() : ''))
       .then((text) => {
         const parsedRows = parseCSV(text)
-        // Same 4-leg blended short-interest rank ScreenerView.tsx's own
+        // Same 3-leg blended short-interest rank ScreenerView.tsx's own
         // Subrank / AssetView.tsx's "Short Interest (blend)" stat show --
         // see screenerFactors.computeShortInterestRanks' own docstring.
         // Computed once here over the full universe, not per-card.
@@ -2540,8 +3150,16 @@ export default function RecommendationsView() {
             // map no longer falls back to yfinance's stale shortPercentOfFloat
             // (which reads 32.7% for a recent IPO like NAVN vs. the real ~6.8%).
             shortPctOfFloatFinra: row.shortPctOfFloatFinra ? Number(row.shortPctOfFloatFinra) : null,
+            shortDaysToCover: row.shortDaysToCover ? Number(row.shortDaysToCover) : null,
             revenueGrowth: row.revenueGrowth ? Number(row.revenueGrowth) : null,
             eulerRevGrowth1y: row.eulerRevGrowth1y ? Number(row.eulerRevGrowth1y) : null,
+            earningsGrowth: row.earningsGrowth ? Number(row.earningsGrowth) : null,
+            earningsGrowthSource: row.earningsGrowthSource || null,
+            estimateGrowth1y: row.estimateGrowth1y ? Number(row.estimateGrowth1y) : null,
+            fwdEps0y: row.fwdEps0y ? Number(row.fwdEps0y) : null,
+            fwdEps1y: row.fwdEps1y ? Number(row.fwdEps1y) : null,
+            operatingMargins: row.operatingMargins ? Number(row.operatingMargins) : null,
+            epsVolatility: row.epsVolatility ? Number(row.epsVolatility) : null,
             heldPercentInsiders: row.heldPercentInsiders ? Number(row.heldPercentInsiders) : null,
             forwardPE: row.forwardPE ? Number(row.forwardPE) : null,
             forwardEps: row.forwardEps ? Number(row.forwardEps) : null,
@@ -2560,6 +3178,9 @@ export default function RecommendationsView() {
             dailyMove: row.dailyMove ? Number(row.dailyMove) : null,
             dailyMoveZ: row.dailyMoveZ ? Number(row.dailyMoveZ) : null,
             trend: row.trend !== undefined && row.trend !== '' ? Number(row.trend) : null,
+            trendR10: row.trendR10 !== undefined && row.trendR10 !== '' ? Number(row.trendR10) : null,
+            sectorRelStrength:
+              row.sectorRelStrength !== undefined && row.sectorRelStrength !== '' ? Number(row.sectorRelStrength) : null,
           }
         }
         setTickerSector(sectors)
@@ -2636,40 +3257,42 @@ export default function RecommendationsView() {
   // sets so they don't drive hedge matching, concentration, or a "To
   // close" suggestion (see nonEquityHoldings).
   const cashTickers = useCashEquivalents()
-  // positionsRef + `now` (explicit instruction, 2026-10-19, after the
-  // frontend review found this was a root cause of the page "getting
-  // stuck"): same pattern moveByTicker above already uses for livePrices --
-  // `positions` itself still gets a brand-new object on every SSE message
-  // (ib_server.py throttles the broadcast rate, but a position genuinely
-  // only changes on an actual trade, far less often than that), yet
-  // heldLongTickers/heldShortTickers used to depend on it directly, which
-  // invalidated them -- and therefore re-ran the full longs/shorts
-  // gate-filter over ~1,900 candidates -- on every single message instead
-  // of only when a position actually changed. Reading through a ref and
-  // keying off the minute tick instead means that expensive re-rank now
-  // runs at most once a minute, same cadence moveByTicker already settled
-  // on, not several times a second.
-  const positionsRef = useRef(positions)
-  positionsRef.current = positions
+  // For PositionSizerModal's Expected Return/Sharpe denominator -- same
+  // one-shot `account` snapshot the SSE effect above seeds alongside
+  // positions/livePrices.
+  const netLiq = account.NetLiquidation ?? null
+  // Explicit instruction (2026-10-20): this page no longer ticks at all --
+  // `positions` itself is now a ONE-SHOT snapshot (seeded once from the first
+  // SSE message, then frozen; see the EventSource effect above), not a value
+  // that updates several times a second the way it used to, so the old
+  // positionsRef+`now`-gated indirection (reading through a ref and only
+  // recomputing on the since-removed minute tick, to avoid re-running this
+  // over ~1,900 candidates on every SSE message) no longer serves any
+  // purpose -- worse, with `now` now frozen at mount, that gate meant this
+  // memo computed exactly ONCE, using whatever `positions` held at the very
+  // first render (still {} -- the SSE snapshot hadn't arrived yet), and then
+  // NEVER recomputed again, so `held` was permanently false and the
+  // in-portfolio card color never showed. Depending on `positions` directly
+  // is correct again now: it only changes once (that single seeded
+  // snapshot), so this recomputes once after it arrives and then stays put,
+  // matching the page's own static-while-mounted behavior.
   const heldLongTickers = useMemo(
     () =>
       new Set(
-        Object.entries(positionsRef.current)
+        Object.entries(positions)
           .filter(([t, p]) => (p?.shares ?? 0) > 0 && !cashTickers.has(t))
           .map(([t]) => t)
       ),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cashTickers, now]
+    [positions, cashTickers]
   )
   const heldShortTickers = useMemo(
     () =>
       new Set(
-        Object.entries(positionsRef.current)
+        Object.entries(positions)
           .filter(([t, p]) => (p?.shares ?? 0) < 0 && !cashTickers.has(t))
           .map(([t]) => t)
       ),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cashTickers, now]
+    [positions, cashTickers]
   )
   const heldCount = useMemo(
     () => Object.entries(positions).filter(([t, p]) => p?.shares && !cashTickers.has(t)).length,
@@ -2691,7 +3314,12 @@ export default function RecommendationsView() {
       .filter(
         (c) =>
           STRONG_BUY_RATINGS.has(c.rating as string) &&
-          !dailyMoveBlocks(moveByTicker[c.ticker], 'Long') &&
+          // Explicit instruction, 2026-10-20: a position already held shouldn't
+          // be blocked by the daily-move gate -- that gate exists to stop a
+          // FRESH entry chasing a big recent move, which doesn't apply to a
+          // position you already own. Concrete case: AMG, held, showing
+          // Blocked purely off today's live move vs its 3-month daily moves.
+          (heldLongTickers.has(c.ticker) || !dailyMoveBlocks(moveByTicker[c.ticker], 'Long')) &&
           !trendBlocks(tickerScreener[c.ticker]?.trend, 'Long') &&
           !earningsBlocksEntry(tickerScreener[c.ticker]?.earningsTimestampStart, now) &&
           !lowVolBlocksEntry(tickerScreener[c.ticker]?.priceVolAnnualized) &&
@@ -2716,13 +3344,23 @@ export default function RecommendationsView() {
           epsRevision0y: tickerScreener[c.ticker]?.epsRevision0y,
           epsRevision1y: tickerScreener[c.ticker]?.epsRevision1y,
           revenueGrowth: tickerScreener[c.ticker]?.revenueGrowth,
+          earningsGrowth: tickerScreener[c.ticker]?.earningsGrowth,
+          earningsGrowthSource: tickerScreener[c.ticker]?.earningsGrowthSource,
+          estimateGrowth1y: tickerScreener[c.ticker]?.estimateGrowth1y,
+          fwdEps0y: tickerScreener[c.ticker]?.fwdEps0y,
+          fwdEps1y: tickerScreener[c.ticker]?.fwdEps1y,
+          operatingMargins: tickerScreener[c.ticker]?.operatingMargins,
+          epsVolatility: tickerScreener[c.ticker]?.epsVolatility,
           trend: tickerScreener[c.ticker]?.trend,
+          trendR10: tickerScreener[c.ticker]?.trendR10,
+          sectorRelStrength: tickerScreener[c.ticker]?.sectorRelStrength,
           eulerRevGrowth1y: tickerScreener[c.ticker]?.eulerRevGrowth1y,
           heldPercentInsiders: tickerScreener[c.ticker]?.heldPercentInsiders,
           forwardPE: tickerScreener[c.ticker]?.forwardPE,
           forwardEps: tickerScreener[c.ticker]?.forwardEps,
           earningsBasis: tickerScreener[c.ticker]?.earningsBasis,
           shortIntRank: tickerScreener[c.ticker]?.shortIntRank,
+          shortDaysToCover: tickerScreener[c.ticker]?.shortDaysToCover,
           analystConsensus: tickerScreener[c.ticker]?.analystConsensus,
           forecastReturn: tickerForecast[c.ticker] ?? null,
           simReturn: tickerSimPerf[c.ticker]?.simReturn ?? null,
@@ -2757,8 +3395,18 @@ export default function RecommendationsView() {
       .filter(
         (c) =>
           STRONG_SELL_RATINGS.has(c.rating as string) &&
-          !dailyMoveBlocks(moveByTicker[c.ticker], 'Short') &&
+          // Held exemption -- see the matching Long filter's own comment above.
+          (heldShortTickers.has(c.ticker) || !dailyMoveBlocks(moveByTicker[c.ticker], 'Short')) &&
           !trendBlocks(tickerScreener[c.ticker]?.trend, 'Short') &&
+          // Bug fix, 2026-10-29: shortRunUpBlocksEntry/reliableBeaterBlocksEntry
+          // were wired into buildRejectionReasons (which feeds
+          // shortBlockedMerged) and in25RestrictedPortfolio, but never into
+          // THIS pool filter -- so a ticker failing only one of these two
+          // gates passed into `shorts` AND got pushed into
+          // shortBlockedMerged, then showed up twice once shortsWithBlocked
+          // concatenated the two (confirmed live: TNDM, trendR10 +22.9%).
+          !shortRunUpBlocksEntry(tickerScreener[c.ticker]?.trendR10) &&
+          !reliableBeaterBlocksEntry(tickerScreener[c.ticker]?.earningsSurpriseAvg, tickerScreener[c.ticker]?.earningsTimestampStart, now) &&
           !shortGrowthBlocksEntry({ ...c, ...tickerScreener[c.ticker] }) &&
           !earningsBlocksEntry(tickerScreener[c.ticker]?.earningsTimestampStart, now) &&
           !lowVolBlocksEntry(tickerScreener[c.ticker]?.priceVolAnnualized) &&
@@ -2783,7 +3431,16 @@ export default function RecommendationsView() {
           epsRevision0y: tickerScreener[c.ticker]?.epsRevision0y,
           epsRevision1y: tickerScreener[c.ticker]?.epsRevision1y,
           revenueGrowth: tickerScreener[c.ticker]?.revenueGrowth,
+          earningsGrowth: tickerScreener[c.ticker]?.earningsGrowth,
+          earningsGrowthSource: tickerScreener[c.ticker]?.earningsGrowthSource,
+          estimateGrowth1y: tickerScreener[c.ticker]?.estimateGrowth1y,
+          fwdEps0y: tickerScreener[c.ticker]?.fwdEps0y,
+          fwdEps1y: tickerScreener[c.ticker]?.fwdEps1y,
+          operatingMargins: tickerScreener[c.ticker]?.operatingMargins,
+          epsVolatility: tickerScreener[c.ticker]?.epsVolatility,
           trend: tickerScreener[c.ticker]?.trend,
+          trendR10: tickerScreener[c.ticker]?.trendR10,
+          sectorRelStrength: tickerScreener[c.ticker]?.sectorRelStrength,
           eulerRevGrowth1y: tickerScreener[c.ticker]?.eulerRevGrowth1y,
           heldPercentInsiders: tickerScreener[c.ticker]?.heldPercentInsiders,
           forwardPE: tickerScreener[c.ticker]?.forwardPE,
@@ -2862,7 +3519,7 @@ export default function RecommendationsView() {
   // trip", not "worst".
   const heldMerged = useMemo(() => {
     const rows: { ticker: string; shares: number; c: Candidate }[] = []
-    for (const [ticker, p] of Object.entries(positionsRef.current)) {
+    for (const [ticker, p] of Object.entries(positions)) {
       if (!p?.shares || cashTickers.has(ticker)) continue
       const side: 'Long' | 'Short' = p.shares > 0 ? 'Long' : 'Short'
       const merged: Candidate = {
@@ -2895,8 +3552,7 @@ export default function RecommendationsView() {
       })
     }
     return rows
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tickerScreener, byTicker, tickerForecast, tickerTargetSide, tickerTargetPool, cashTickers, moveByTicker, now])
+  }, [tickerScreener, byTicker, tickerForecast, tickerTargetSide, tickerTargetPool, cashTickers, moveByTicker, now, positions])
 
   const closes: CloseRow[] = useMemo(() => {
     const rows: CloseRow[] = []
@@ -2996,13 +3652,14 @@ export default function RecommendationsView() {
 
   // Held positions up >= TAKE_PROFIT_SD sd in their favour today (see that
   // constant) -- live when an IB tick from today exists, otherwise the last
-  // completed session. Biggest favourable move first. Refreshed on the
-  // minute tick, reading the latest livePrices through livePricesRef.
+  // completed session. Biggest favourable move first. livePrices is a
+  // one-shot snapshot now (see moveByTicker's own comment above), so this
+  // reads it directly rather than through the old now-gated ref.
   const takeProfitPositions: CloseRow[] = useMemo(() => {
     const rows: CloseRow[] = []
     for (const { ticker, shares, c } of heldMerged) {
       const side: 'Long' | 'Short' = shares > 0 ? 'Long' : 'Short'
-      const m = dailyMoveOf(dailyHistory3mo[ticker], livePricesRef.current[ticker], c.dailyMove, c.dailyMoveZ)
+      const m = dailyMoveOf(dailyHistory3mo[ticker], livePrices[ticker], c.dailyMove, c.dailyMoveZ)
       if (!m) continue
       const favour = (side === 'Long' ? 1 : -1) * m.z
       if (favour < TAKE_PROFIT_SD) continue
@@ -3021,8 +3678,7 @@ export default function RecommendationsView() {
       })
     }
     return rows.sort((a, b) => b._severity - a._severity)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [heldMerged, dailyHistory3mo, now])
+  }, [heldMerged, dailyHistory3mo, livePrices])
 
   // Every held position NOT already in one of the lists above -- explicit
   // instruction: the "nothing to see here" bucket, so every held position
@@ -3104,12 +3760,24 @@ export default function RecommendationsView() {
         c.simReturn,
         now
       )
-      const reasons = buildRejectionReasons({ c, tickerScreener, now, dailyMove: moveByTicker[raw.ticker] })
+      const held = c.rating === 'Strong Buy' ? heldLongTickers.has(raw.ticker) : heldShortTickers.has(raw.ticker)
+      const reasons = buildRejectionReasons({ c, tickerScreener, now, dailyMove: moveByTicker[raw.ticker], held })
       if (reasons.length === 0) continue
       rows.push({ ...c, reasons })
     }
     return rows.sort((a, b) => a.ticker.localeCompare(b.ticker))
-  }, [data, tickerScreener, tickerForecast, tickerSimPerf, tickerTargetSide, tickerTargetPool, now, moveByTicker])
+  }, [
+    data,
+    tickerScreener,
+    tickerForecast,
+    tickerSimPerf,
+    tickerTargetSide,
+    tickerTargetPool,
+    now,
+    moveByTicker,
+    heldLongTickers,
+    heldShortTickers,
+  ])
   // Blocked Long / Blocked Short are in score (= percentile) order, like the Long and
   // Short idea lists (explicit instruction; they used to be alphabetical): Strong Buy
   // best percentile first (score ascending), Strong Sell worst percentile first (score
@@ -3123,27 +3791,22 @@ export default function RecommendationsView() {
     [rejectedStrong]
   )
 
-  // Blocked candidates in the top/bottom RESTRICTED_PCT_4 (5%) -- same cut
-  // ib_server.py's robot and modules/backtest.py's entryRuleRestricted4 use
-  // -- merged INTO Long/Short itself (explicit instruction, 2026-10-17)
-  // rather than only showing in the separate Long blocked/Short blocked
-  // tab, so a high-conviction name that's merely gated doesn't disappear
-  // from the list you actually scan. `blocked`/`blockReasons` mark each row
-  // so RecommendationCard can tell these apart from a normal pick (see its
-  // own comment on the resulting color rule).
-  const RESTRICTED_PCT_4 = 5
-  const longBlockedTop5: RankedCandidate[] = useMemo(
-    () =>
-      rejectedStrongBuy
-        .filter((c) => c.scorePercentile !== null && c.scorePercentile !== undefined && c.scorePercentile < RESTRICTED_PCT_4)
-        .map((c) => ({ ...c, _sortScore: c.score ?? 1, blocked: true, blockReasons: c.reasons })),
+  // Every blocked Strong Buy/Strong Sell -- merged INTO Long/Short itself
+  // (explicit instruction, 2026-10-17; widened to the WHOLE blocked
+  // population, not just the top/bottom 5% by scorePercentile, explicit
+  // instruction 2026-10-28 -- concrete case: CRDO at scorePercentile 5.8,
+  // just outside the old <5 cutoff, was only visible in the separate Long
+  // blocked tab even though it's a Strong Buy) rather than only showing in
+  // the separate Long blocked/Short blocked tab, so a gated name doesn't
+  // disappear from the list you actually scan. `blocked`/`blockReasons`
+  // mark each row so RecommendationCard can tell these apart from a normal
+  // pick (see its own comment on the resulting color rule).
+  const longBlockedMerged: RankedCandidate[] = useMemo(
+    () => rejectedStrongBuy.map((c) => ({ ...c, _sortScore: c.score ?? 1, blocked: true, blockReasons: c.reasons })),
     [rejectedStrongBuy]
   )
-  const shortBlockedTop5: RankedCandidate[] = useMemo(
-    () =>
-      rejectedStrongSell
-        .filter((c) => c.scorePercentile !== null && c.scorePercentile !== undefined && c.scorePercentile >= 100 - RESTRICTED_PCT_4)
-        .map((c) => ({ ...c, _sortScore: c.score ?? 0, blocked: true, blockReasons: c.reasons })),
+  const shortBlockedMerged: RankedCandidate[] = useMemo(
+    () => rejectedStrongSell.map((c) => ({ ...c, _sortScore: c.score ?? 0, blocked: true, blockReasons: c.reasons })),
     [rejectedStrongSell]
   )
   // Long/Short themselves, with the top/bottom-5% blocked rows interleaved
@@ -3151,12 +3814,12 @@ export default function RecommendationsView() {
   // still reads as one ranked pool, not "the real picks, then the blocked
   // ones tacked on."
   const longsWithBlocked: RankedCandidate[] = useMemo(
-    () => [...longs, ...longBlockedTop5].sort((a, b) => a._sortScore - b._sortScore),
-    [longs, longBlockedTop5]
+    () => [...longs, ...longBlockedMerged].sort((a, b) => a._sortScore - b._sortScore),
+    [longs, longBlockedMerged]
   )
   const shortsWithBlocked: RankedCandidate[] = useMemo(
-    () => [...shorts, ...shortBlockedTop5].sort((a, b) => b._sortScore - a._sortScore),
-    [shorts, shortBlockedTop5]
+    () => [...shorts, ...shortBlockedMerged].sort((a, b) => b._sortScore - a._sortScore),
+    [shorts, shortBlockedMerged]
   )
 
   // An industry-level roll-up of the same per-factor thumbs every single-
@@ -3431,6 +4094,7 @@ export default function RecommendationsView() {
                 live={livePrices[c.ticker]}
                 dailyHistory3mo={dailyHistory3mo}
                 monthlyHistory={monthlyHistory}
+                onOpenSizer={setSizerCandidate}
               />
             )}
             emptyMessage="No held position currently has a rating contradiction or a risk flag."
@@ -3447,6 +4111,7 @@ export default function RecommendationsView() {
                 dailyHistory3mo={dailyHistory3mo}
                 monthlyHistory={monthlyHistory}
                 goodSign
+                onOpenSizer={setSizerCandidate}
               />
             )}
             emptyMessage={`No held position has moved ${TAKE_PROFIT_SD}σ or more in its favour today.`}
@@ -3464,6 +4129,7 @@ export default function RecommendationsView() {
                 monthlyHistory={monthlyHistory}
                 goodSign={c._earningsMoveFavorable}
                 badSign={c._earningsMoveAdverse}
+                onOpenSizer={setSizerCandidate}
               />
             )}
             emptyMessage="No held position reports earnings in the next 3 days."
@@ -3479,6 +4145,7 @@ export default function RecommendationsView() {
                 live={livePrices[c.ticker]}
                 dailyHistory3mo={dailyHistory3mo}
                 monthlyHistory={monthlyHistory}
+                onOpenSizer={setSizerCandidate}
               />
             )}
             emptyMessage="Every held long is rated Strong Buy."
@@ -3494,6 +4161,7 @@ export default function RecommendationsView() {
                 live={livePrices[c.ticker]}
                 dailyHistory3mo={dailyHistory3mo}
                 monthlyHistory={monthlyHistory}
+                onOpenSizer={setSizerCandidate}
               />
             )}
             emptyMessage="Every held short is rated Strong Sell."
@@ -3509,6 +4177,7 @@ export default function RecommendationsView() {
                 live={livePrices[c.ticker]}
                 dailyHistory3mo={dailyHistory3mo}
                 monthlyHistory={monthlyHistory}
+                onOpenSizer={setSizerCandidate}
               />
             )}
             emptyMessage="Every held position is flagged in one of the other containers."
@@ -3531,6 +4200,7 @@ export default function RecommendationsView() {
                 monthlyHistory={monthlyHistory}
                 side="Long"
                 now={now}
+                onOpenSizer={setSizerCandidate}
               />
             )}
             emptyMessage="No Strong Buy candidates clearing the earnings/sim-return/volatility gates right now."
@@ -3551,6 +4221,7 @@ export default function RecommendationsView() {
                 monthlyHistory={monthlyHistory}
                 side="Long"
                 now={now}
+                onOpenSizer={setSizerCandidate}
               />
             )}
             emptyMessage="Every current Strong Buy candidate clears the Long opening gates."
@@ -3572,6 +4243,7 @@ export default function RecommendationsView() {
                 monthlyHistory={monthlyHistory}
                 side="Short"
                 now={now}
+                onOpenSizer={setSizerCandidate}
               />
             )}
             emptyMessage="No Strong Sell candidates clearing the earnings/sim-return/growth/volatility gates right now."
@@ -3592,6 +4264,7 @@ export default function RecommendationsView() {
                 monthlyHistory={monthlyHistory}
                 side="Short"
                 now={now}
+                onOpenSizer={setSizerCandidate}
               />
             )}
             emptyMessage="Every current Strong Sell candidate clears the Short opening gates."
@@ -3640,6 +4313,19 @@ export default function RecommendationsView() {
           </section>
           )}
         </>
+      )}
+      {sizerCandidate && (
+        <PositionSizerModal
+          candidate={sizerCandidate}
+          onClose={() => setSizerCandidate(null)}
+          positions={positions}
+          cashTickers={cashTickers}
+          tickerForecast={tickerForecast}
+          livePrices={livePrices}
+          dailyHistory3mo={dailyHistory3mo}
+          monthlyHistory={monthlyHistory}
+          netLiq={netLiq}
+        />
       )}
     </div>
   )

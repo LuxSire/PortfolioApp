@@ -995,17 +995,6 @@ def margin_rank(rows):
     }
 
 
-def operating_margin_rank(rows):
-    """High operatingMargins ranks better -- standalone from margin_rank's
-    blended profit/operating/gross average above (explicit instruction,
-    2026-11-15: carved out as its own 1% factor, funded by earnings_growth's
-    own -1pp, see FACTOR_WEIGHTS). Same neg_if_positive treatment as
-    revenueGrowth/ROE/margin_rank: a negative operating margin is a
-    qualitatively worse signal than "low positive," not just a lower rank
-    on the same scale."""
-    return rank_ascending(rows, neg_if_positive("operatingMargins"))
-
-
 def eps_volatility_rank(rows):
     """Low epsVolatility ranks better. epsVolatility (see
     IBApp._eps_volatility) is stdev/mean(|value|) of the last (up to) 5
@@ -2162,15 +2151,21 @@ FACTOR_WEIGHTS = {
     # factor_rank_ic/the Scoring tab's IC column -- neither filters by
     # weight), so a sign flip can still be caught here later.
     # Trimmed 1pp everywhere (explicit instruction, 2026-11-15) to fund
-    # sim_sharpe_ratio's new 1% weight below -- both read the SAME
+    # sim_sharpe_ratio's new weight below -- both read the SAME
     # modules.simulations Monte Carlo output, just risk-adjusted vs. not.
-    "forecast_return": ("Simulations (sim return)", 0.18, 0.18, 0.18, 0.18, 0.18),
+    # Trimmed ANOTHER 1pp everywhere (explicit instruction, 2026-11-15) to
+    # fund exp_revenue_growth's own +1pp below.
+    "forecast_return": ("Simulations (sim return)", 0.17, 0.17, 0.17, 0.17, 0.17),
     # PLAIN simReturn/simReturnVol (NOT simSharpe's own Modified/Israelsen
     # version) -- see sim_sharpe_ratio_rank's own docstring for why the
     # plain ratio, not the Modified one, is the correct choice for a
     # factor read from both ends of one ranked list (longs from the top,
-    # shorts from the bottom).
-    "sim_sharpe_ratio": ("Simulations (risk-adjusted)", 0.01, 0.01, 0.01, 0.01, 0.01),
+    # shorts from the bottom). 1%->2% everywhere (explicit instruction,
+    # 2026-11-15) -- funded by removing the standalone operating_margin
+    # factor (a duplicate of margin_rank's existing blended profit/
+    # operating/gross average, see that function's own comment) and
+    # handing its 1pp here instead.
+    "sim_sharpe_ratio": ("Simulations (risk-adjusted)", 0.02, 0.02, 0.02, 0.02, 0.02),
     "sim_prob_above": ("Simulations (% paths above price)", 0.00, 0.00, 0.00, 0.00, 0.00),
     # Trimmed in Standard only (3%->2%) to help fund earnings_surprise/
     # earnings_pead, alongside short_interest -- explicit instruction to
@@ -2208,13 +2203,8 @@ FACTOR_WEIGHTS = {
     # of sector_rel_strength's funding, see momentum's own comment above.
     # 5%->3% everywhere (explicit instruction, 2026-11-13) -- funds
     # exp_revenue_growth's own flip-to-contrarian +2pp above.
-    # 3%->2% everywhere (explicit instruction, 2026-11-15) -- funds the new
-    # standalone operating_margin factor's 1% weight below.
+    # 3%->2% everywhere (explicit instruction, 2026-11-15).
     "earnings_growth": ("Earnings growth", 0.02, 0.02, 0.02, 0.02, 0.02),
-    # New standalone factor (explicit instruction, 2026-11-15), carved out
-    # of margin_rank's blended profit/operating/gross average -- operating
-    # margin on its own, funded by earnings_growth's own -1pp above.
-    "operating_margin": ("Operating margin", 0.01, 0.01, 0.01, 0.01, 0.01),
     # New factor (explicit instruction, 2026-10-24): sector relative
     # strength vs. market, 60bd trailing, contrarian (see
     # modules.derive.reconcile_sector_relative_strength for the evidence).
@@ -2243,8 +2233,9 @@ FACTOR_WEIGHTS = {
     # (see exp_revenue_growth_rank's own docstring -- backtest rank-IC
     # -0.0756 at the old polarity, one of the larger-magnitude readings in
     # the whole table) -- funded by trimming earnings_growth's own -2pp
-    # below.
-    "exp_revenue_growth": ("Eulerpool expected revenue growth (forward consensus, contrarian)", 0.02, 0.02, 0.02, 0.02, 0.02),
+    # below. 2%->3% everywhere (explicit instruction, 2026-11-15), funded
+    # by trimming forecast_return's own -1pp above.
+    "exp_revenue_growth": ("Eulerpool expected revenue growth (forward consensus, contrarian)", 0.03, 0.03, 0.03, 0.03, 0.03),
     # Standard/Utilities/Growth 7%->5% (explicit instruction, 2026-10-25),
     # funding peg's +2pp above -- see peg's own comment.
     # Financials 2%->1% (explicit instruction, 2026-10-25, IC -0.047
@@ -2386,7 +2377,6 @@ def compute_factor_ranks(
         "institutional": institutional_rank(rows, institutional_scores),
         "insiders": insiders_rank(rows, insider_scores),
         "margin": margin_rank(rows),
-        "operating_margin": operating_margin_rank(rows),
         "fair_value": fair_value_rank(rows, fair_value_scores),
         "guidance": guidance_rank(rows, guidance_scores),
     }
