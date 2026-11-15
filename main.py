@@ -381,6 +381,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from modules.IBApp import IBApp
 from modules.scoring import (
@@ -403,6 +404,7 @@ from modules.scoring import (
 )
 from modules.chatbot import answer_question
 from modules.finra import SHORT_INTEREST_FILE, fetch_short_interest
+from modules.options import OPTION_CHAIN_ACTIVITY_FILE, collect_option_chain_activity
 from modules.simulations import run_iter as run_eps_simulations_iter
 from modules.portfolio_optimizer import build_target_portfolio
 from modules.sector_groups import get_sector_group
@@ -441,6 +443,7 @@ from modules.eulerpool import (
 from modules.social_sentiment import SENTIMENT_FILE, fetch_social_sentiment
 from modules.theme_classifier import classify_themes
 from modules.acquisitions import deactivate_acquisition_targets
+from modules.price_filter import deactivate_low_price_tickers
 
 # Every JSON file a downloader (this module, ib_server.py,
 # social_sentiment.py) produces lives here -- keeps the project root from
@@ -565,7 +568,26 @@ RATED_FOR_EXTRAS = {"Strong Buy", "Buy", "Sell", "Strong Sell"}
 # Add a ticker here only after confirming by hand what it actually is --
 # genuinely US-focused (CRSP-style) or a foreign name being deliberately
 # included (ARM-style) -- not just because usa_only happened to drop it.
-COUNTRY_OVERRIDE_TICKERS = {"ARM", "ASML", "BIRK", "CRSP", "NBIS", "ONON"}
+#
+# The 44 below (explicit instruction, 2026-11-11) were found frozen at
+# lastDownload 2026-08-29 in raw_data.json -- not a data error per ticker,
+# but this same usa_only filter silently dropping every one of them from
+# every fetch since (each is foreign-domiciled by yfinance's own `country`
+# field -- Bermuda/Cayman/UK/Canada/etc. -- but is an ordinary US-exchange
+# listing symbols.json already carries as active/rated), so raw_data.json
+# never got a chance to re-merge them and their screen_data.csv/
+# sorted_screen.csv rows just carried the same stale fundamentals forward
+# indefinitely via fill_missing_from_previous. Found by comparing lastDownload
+# across all active, rated tickers -- see this module's own download()
+# docstring for the merge this restores them to.
+COUNTRY_OVERRIDE_TICKERS = {
+    "ARM", "ASML", "BIRK", "CRSP", "NBIS", "ONON",
+    "ALKS", "AS", "ASC", "AUPH", "BBUC", "BLSH", "BLX", "BP", "CCJ", "CPRI",
+    "CRDO", "CSTM", "DHT", "EQNR", "ESNT", "ETN", "FN", "GENI", "GLNG",
+    "HMY", "HSBC", "LILAK", "LIVN", "MICC", "NBR", "NU", "NVT", "NXPI",
+    "OSW", "PBR", "PNR", "SE", "SEDG", "SGHC", "SHEL", "SHOP", "SIG",
+    "SPOT", "SQM", "STNG", "TNK", "TSM", "UL", "ZGN",
+}
 
 FIELDNAMES = [
     "ticker", "name", "sector", "forwardPE", "forwardEps", "epsCurrentYear", "trailingPE", "trailingPS", "pegRatio", "priceToFCF",
@@ -611,9 +633,13 @@ FIELDNAMES = [
     # entry gate (no new long above +1 sd, no new short below -1 sd).
     "dailyMove",
     "dailyMoveZ",
-    # 10-day Trend Score (derive.reconcile_trend) -- an ENTRY FILTER only,
-    # not scored: no new long at <= 30, no new short at >= 70.
+    # 10-day Trend Score (derive.reconcile_trend) -- informational only now
+    # (no longer an entry gate, removed 2026-11-13).
     "trend",
+    # Raw (non-percentile) 10-day price return behind `trend` above -- used
+    # to feed an absolute short-side run-up guard, removed entirely
+    # (2026-11-14). Still written for display.
+    "trendR10",
     # Sector relative strength vs. market, 60bd trailing, contrarian --
     # SCORED (see derive.reconcile_sector_relative_strength / FACTOR_WEIGHTS'
     # "sector_rel_strength" entry).
@@ -680,22 +706,39 @@ def load_tickers(path):
 
 
 def load_sectors(path):
-    """Reads {ticker: sector} for active symbols that have a curated sector in
-    symbols.json. This takes precedence over IBApp's live yfinance lookup, since
-    it's where manual corrections (e.g. reclassifying a ticker) are kept."""
+    """Reads {ticker: [{"industry": str, "weight": float}, ...]} for active
+    symbols that have a curated "sectors" list in symbols.json (every entry's
+    weights sum to 1.0 -- a single-industry ticker is just a one-element list
+    with weight 1.0; see apply_sector_overrides/get_sector_group_weighted for
+    how multiple entries blend). This takes precedence over IBApp's live
+    yfinance lookup, since it's where manual corrections and multi-industry
+    reclassifications (e.g. AMZN split between Internet Retail and AWS'
+    Software - Infrastructure) are kept."""
     with open(path) as f:
         symbols = json.load(f)
     return {
-        s["symbol"].strip().upper(): s["sector"]
+        s["symbol"].strip().upper(): s["sectors"]
         for s in symbols
-        if s.get("active") == 1 and s.get("symbol") and s.get("sector")
+        if s.get("active") == 1 and s.get("symbol") and s.get("sectors")
     }
 
 
 def apply_sector_overrides(data, sectors):
+    """Mutates `data` in place: sets d["sectors"] to the curated weighted
+    list (see load_sectors) for any ticker that has one, and d["sector"] to
+    that list's HIGHEST-WEIGHT industry -- the single granular-industry
+    string every existing single-industry consumer (sorted_screen.csv's own
+    "sector" column, modules/simulations.py's peer-group lookup, the
+    Screener/Assets/Asset-page UI) still reads. Those consumers aren't
+    multi-industry-aware yet; d["sectors"] is there for the ones that are
+    (currently just derive.reconcile_sector_relative_strength's weighted
+    sectorRelStrength -- see get_sector_group_weighted)."""
     for symbol, d in data.items():
-        if symbol in sectors:
-            d["sector"] = sectors[symbol]
+        entries = sectors.get(symbol)
+        if not entries:
+            continue
+        d["sectors"] = entries
+        d["sector"] = max(entries, key=lambda e: e["weight"])["industry"]
 
 
 def load_pe_data(path):
@@ -1352,6 +1395,10 @@ IB_HISTORY_CLIENT_ID = 7
 # rather than colliding on IB_HISTORY_CLIENT_ID above.
 IB_HOURLY_HISTORY_CLIENT_ID = 8
 
+# Separate id again for download_options' own direct connection -- same
+# "distinct clientId per direct connection" reasoning as the two above.
+IB_OPTIONS_CLIENT_ID = 9
+
 
 async def refresh_ib_daily_history(app, tickers=None, overwrite=False, duration="3 M", force=False):
     """Connects `app` to IB Gateway (if it isn't already) just long enough
@@ -1728,6 +1775,7 @@ def download(tickers=None):
     explicit = bool(tickers)
     if not explicit:
         deactivate_acquisition_targets()  # takeover targets leave the universe (see modules/acquisitions.py)
+        deactivate_low_price_tickers()  # sub-$5 tickers leave the universe (see modules/price_filter.py)
     universe = sorted({t.strip().upper() for t in tickers}) if explicit else load_tickers(SYMBOLS_FILE)
     print(f"download: {len(universe)} tickers")
 
@@ -1795,6 +1843,7 @@ def recalc(fresh_momentum=False, force_prices=False):
     cached bars, so `recalc` on its own makes ZERO network calls."""
     app = IBApp()
     deactivate_acquisition_targets()  # takeover targets leave the universe (see modules/acquisitions.py)
+    deactivate_low_price_tickers()  # sub-$5 tickers leave the universe (see modules/price_filter.py)
     data = build_screen_rows()
     print(f"recalc: built {len(data)} screen rows from raw dumps")
     apply_sector_overrides(data, load_sectors(SYMBOLS_FILE))
@@ -1998,9 +2047,11 @@ def write_sorted_screen_csv(data):
         consensus_scores maps score_rows was just handed -- so the CSV
         column and the composite score can never disagree. Three of the
         short-interest fields are FINRA's own biweekly settlement figures;
-        shortVolumeRatio is Eulerpool's daily short-volume-tape average, a
-        fourth and independent leg (see scoring.load_short_interest_scores/
-        short_interest_rank). analystConsensus is Eulerpool's own
+        shortVolumeRatio is Eulerpool's daily short-volume-tape average,
+        its own independent factor (scoring.short_volume_ratio_rank,
+        split out of short_interest_rank 2026-10-31 -- see
+        scoring.load_short_interest_scores for where it's loaded from).
+        analystConsensus is Eulerpool's own
         [-1, 1] aggregate sell-side stance (see
         scoring.analyst_consensus_score) -- where coverage stands RIGHT
         NOW, not the same thing as targetUpside's price-target math."""
@@ -2302,6 +2353,56 @@ def download_short_interest(force=False):
     fetch_short_interest(tickers)
 
 
+async def _download_options_async():
+    app = IBApp()
+    await app.connect_async(client_id=IB_OPTIONS_CLIENT_ID)
+    try:
+        await collect_option_chain_activity(app)
+    finally:
+        app.ib.disconnect()
+
+
+def download_options(force=False):
+    """Fetches daily option put/call volume + open interest by contract/
+    expiry for large-cap tickers (see modules.options.
+    collect_option_chain_activity) -- moved out of ib_server.py (explicit
+    instruction, 2026-10-28), same "its own module, called from main.py"
+    shape as download_short_interest/download_form4/etc. Opens its own
+    direct IB Gateway connection (IB_OPTIONS_CLIENT_ID), same as
+    refresh_ib_daily_history's own direct-connect path -- unlike that
+    function, this doesn't bother routing through ib_server.py when it's
+    already running: a brief, on-demand options pull like this doesn't need
+    that complexity. Best-effort: prints and returns on any failure (no IB
+    Gateway, connect failure, mid-pull exception) rather than failing the
+    whole `all` run -- options data is a research input, not required for
+    anything that scores today.
+
+    Self-gated on today's date already being in OPTION_CHAIN_ACTIVITY_FILE
+    (explicit instruction: this is a once-a-day pull, not something that
+    needs re-running within the same day) -- pass force=True, or run
+    `python main.py options overwrite`, to re-collect anyway."""
+    if not force and _today_already_collected():
+        print(f"Option-chain already collected today -- skipping (see {OPTION_CHAIN_ACTIVITY_FILE})")
+        return
+    if not _ib_gateway_reachable():
+        print("IB Gateway not reachable at 127.0.0.1:4001 -- skipping option-chain collection")
+        return
+    try:
+        asyncio.run(_download_options_async())
+    except Exception as exc:
+        print(f"Option-chain collection failed, skipping: {exc!r}")
+
+
+def _today_already_collected():
+    try:
+        with open(OPTION_CHAIN_ACTIVITY_FILE) as f:
+            store = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return False
+    today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    return today in store
+
+
 def download_form4(force=False):
     """Fetches SEC EDGAR Form 4 insider-transaction filings (see
     sec_edgar.fetch_form4) for the ENTIRE scored universe (every ticker in
@@ -2393,11 +2494,12 @@ def download_eulerpool():
       4. Daily short-volume ratio (modules.eulerpool.fetch_short_volume)
          -- a trailing 10-trading-day average of FINRA's own daily short-
          sale volume tape, feeding modules.scoring.load_short_interest_
-         scores as a fourth leg of short_interest_rank (see that
-         function's own docstring) -- genuinely new, higher-frequency data
-         this project never ingested before (distinct from FINRA's
-         biweekly short-INTEREST settlement file modules.finra already
-         pulls directly).
+         scores, which short_volume_ratio_rank scores as its own
+         standalone factor (split out of short_interest_rank 2026-10-31
+         -- see that function's own docstring) -- genuinely new, higher-
+         frequency data this project never ingested before (distinct from
+         FINRA's biweekly short-INTEREST settlement file modules.finra
+         already pulls directly).
       5. Historical EPS-estimate series (modules.eulerpool.
          fetch_eps_estimates) -- feeding modules.derive.eps_volatility as
          a third historical-EPS source alongside SEC company_facts and
@@ -2647,6 +2749,19 @@ def download_simulations(tickers=None):
     for t, consensus in analyst_consensus_score(GRADES_FILE).items():
         if t in data:
             data[t]["analystConsensus"] = consensus
+    # Curated weighted industry split (symbols.json's "sectors" field --
+    # see load_sectors/apply_sector_overrides) merged in the same
+    # on-demand way as analystConsensus above: screen_data.csv only ever
+    # carries the single flattened "sector" column (the highest-weight
+    # entry), so a multi-industry ticker's OTHER entries only exist here,
+    # read straight from symbols.json. simulate_ticker's own
+    # _weighted_peer_median falls back to a single {industry, weight: 1.0}
+    # entry from row["sector"] for every ticker that has no "sectors" key
+    # at all, so this is additive -- nothing downstream breaks for the
+    # ~98% of tickers that aren't explicitly split.
+    for t, entries in load_sectors(SYMBOLS_FILE).items():
+        if t in data:
+            data[t]["sectors"] = entries
     if not tickers or tickers == ["--all"]:
         tickers = sorted(data.keys())
     else:
@@ -2731,17 +2846,23 @@ def download_backtest():
 # at the repo root for the table this writes to. Standard libpq env vars
 # (PGHOST/PGPORT/PGUSER/PGPASSWORD) are honored by psycopg2.connect()
 # automatically when not passed explicitly, so this needs no project-
-# specific connection config of its own; only the database name is
-# hardcoded, matching schema.sql's own "CREATE DATABASE luxsire" step.
+# specific connection config of its own beyond the port below; only the
+# database name is hardcoded, matching schema.sql's own "CREATE DATABASE
+# luxsire" step.
 DB_NAME = "luxsire"
+# This machine's local Postgres listens on 5440, not the 5432 default --
+# confirmed live, 2026-10-28 (every db_save_* call failed against the
+# default port's socket). PGPORT, if set in the environment, still wins
+# (passing port= explicitly would override it otherwise).
+DB_PORT = os.environ.get("PGPORT", "5440")
 
 
 def _pg_connect(label):
-    """psycopg2 connection to DB_NAME, or None -- prints why and returns
-    None on anything that would stop a db_* step from writing (psycopg2
-    not installed, Postgres unreachable), the shared best-effort entry
-    point every db_* function below uses so `python main.py all` never
-    fails over this. Returns (psycopg2, execute_values, conn)."""
+    """psycopg2 connection to DB_NAME on DB_PORT, or None -- prints why and
+    returns None on anything that would stop a db_* step from writing
+    (psycopg2 not installed, Postgres unreachable), the shared best-effort
+    entry point every db_* function below uses so `python main.py all`
+    never fails over this. Returns (psycopg2, execute_values, conn)."""
     try:
         import psycopg2
         from psycopg2.extras import execute_values
@@ -2749,11 +2870,29 @@ def _pg_connect(label):
         print(f"{label}: psycopg2 not installed (see requirements.txt) -- skipping Postgres mirror")
         return None
     try:
-        conn = psycopg2.connect(dbname=DB_NAME)
+        conn = psycopg2.connect(dbname=DB_NAME, port=DB_PORT)
     except Exception as exc:
         print(f"{label}: couldn't connect to Postgres database '{DB_NAME}': {exc} -- skipping Postgres mirror")
         return None
     return psycopg2, execute_values, conn
+
+
+def db_save_all():
+    """Runs every db_save_* Postgres mirror in one call -- same sequence
+    `python main.py all` already runs at the end of its own pipeline, but
+    callable on its own (`python main.py dbsaveall`) to re-mirror whatever
+    is already on disk into Postgres without re-running the whole
+    download/recalc pipeline first -- e.g. after schema.sql changed, or
+    after a table got dropped/truncated by hand. Each step is already
+    best-effort on its own (see _pg_connect) -- never fails partway
+    through the rest of this sequence."""
+    db_save()
+    db_save_daily_prices()
+    db_save_hourly_prices()
+    db_save_sorted_screen_history()
+    db_save_recommendations_history()
+    db_save_option_chain_activity()
+    db_save_backtest_history()
 
 
 def db_save():
@@ -2800,8 +2939,11 @@ def db_save():
 
 def db_save_daily_prices():
     """Upserts IB's and yfinance's own daily bars into ONE `prices_daily`
-    table (see schema.sql: PRIMARY KEY (symbol, provider, date), `ohlcv`
-    JSONB) -- explicit instruction, 2026-10-25: a single table
+    table (see schema.sql: PRIMARY KEY (symbol, provider, date), `data`
+    JSONB -- named `data` to match the live table, confirmed live
+    2026-10-28: it was created/renamed from this column's original name
+    `ohlcv` at some point, and the INSERT failed until this matched it)
+    -- explicit instruction, 2026-10-25: a single table
     distinguished by `provider` + `date`, one JSONB column for the whole
     OHLCV payload rather than separate nullable open/high/low/close/volume
     columns, since IB's own bars (DAILY_3MO_HISTORY_FILE) carry the full
@@ -2844,13 +2986,13 @@ def db_save_daily_prices():
         with conn, conn.cursor() as cur:
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS prices_daily ("
-                "symbol TEXT NOT NULL, provider TEXT NOT NULL, date DATE NOT NULL, ohlcv JSONB NOT NULL, "
+                "symbol TEXT NOT NULL, provider TEXT NOT NULL, date DATE NOT NULL, data JSONB NOT NULL, "
                 "PRIMARY KEY (symbol, provider, date))"
             )
             execute_values(
                 cur,
-                "INSERT INTO prices_daily (symbol, provider, date, ohlcv) VALUES %s "
-                "ON CONFLICT (symbol, provider, date) DO UPDATE SET ohlcv = EXCLUDED.ohlcv",
+                "INSERT INTO prices_daily (symbol, provider, date, data) VALUES %s "
+                "ON CONFLICT (symbol, provider, date) DO UPDATE SET data = EXCLUDED.data",
                 rows,
                 template="(%s, %s, %s, %s::jsonb)",
                 page_size=1000,
@@ -2865,7 +3007,8 @@ def db_save_daily_prices():
 def db_save_hourly_prices():
     """Upserts IB's own hourly bars (HOURLY_HISTORY_FILE) into their own
     `prices_hourly` table (see schema.sql: PRIMARY KEY (symbol, provider,
-    ts), `ohlcv` JSONB) -- explicit instruction, 2026-10-25: same shape as
+    ts), `data` JSONB -- see db_save_daily_prices' own docstring for why
+    `data`, not `ohlcv`) -- explicit instruction, 2026-10-25: same shape as
     prices_daily but its own table, since hourly bars are a different
     grain (TIMESTAMP, not DATE). IB is the only provider today, but the
     `provider` column is kept for symmetry with prices_daily rather than
@@ -2902,13 +3045,13 @@ def db_save_hourly_prices():
         with conn, conn.cursor() as cur:
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS prices_hourly ("
-                "symbol TEXT NOT NULL, provider TEXT NOT NULL, ts TIMESTAMP NOT NULL, ohlcv JSONB NOT NULL, "
+                "symbol TEXT NOT NULL, provider TEXT NOT NULL, ts TIMESTAMP NOT NULL, data JSONB NOT NULL, "
                 "PRIMARY KEY (symbol, provider, ts))"
             )
             execute_values(
                 cur,
-                "INSERT INTO prices_hourly (symbol, provider, ts, ohlcv) VALUES %s "
-                "ON CONFLICT (symbol, provider, ts) DO UPDATE SET ohlcv = EXCLUDED.ohlcv",
+                "INSERT INTO prices_hourly (symbol, provider, ts, data) VALUES %s "
+                "ON CONFLICT (symbol, provider, ts) DO UPDATE SET data = EXCLUDED.data",
                 rows,
                 template="(%s, %s, %s, %s::jsonb)",
                 page_size=1000,
@@ -2953,7 +3096,7 @@ def _replace_by_date(cur, table, rows, date_idx=0):
     hardcoded table names, never user input."""
     dates = sorted({r[date_idx] for r in rows})
     if dates:
-        cur.execute(f"DELETE FROM {table} WHERE date = ANY(%s)", (dates,))
+        cur.execute(f"DELETE FROM {table} WHERE date = ANY(%s::date[])", (dates,))
 
 
 def db_save_sorted_screen_history():
@@ -3067,6 +3210,64 @@ def db_save_recommendations_history():
         conn.close()
 
 
+def db_save_option_chain_activity():
+    """Upserts OPTION_CHAIN_ACTIVITY_FILE (see modules.options.
+    collect_option_chain_activity) into `option_chain_activity` (see
+    schema.sql: PRIMARY KEY (date, symbol), `data` JSONB) -- one row per
+    (date, ticker), that ticker's whole list of per-contract rows
+    (expiry/strike/right/volume/openInterest/impliedVol) as `data`. Same
+    (date, symbol, data JSONB) shape as db_save_sorted_screen_history/
+    db_save_recommendations_history, for the same reason: a day's option
+    data is a research input a later pass will query over time, not
+    something that needs fixed columns.
+
+    Best-effort (see _pg_connect) -- never fails the rest of `python
+    main.py all`. Creates the table itself if it doesn't exist yet
+    (schema.sql's own DDL, inlined). Re-running an already-saved date
+    deletes that date's rows and inserts fresh ones (see _replace_by_date);
+    a new date just inserts. Run via `python main.py
+    dbsaveoptionchain`, or automatically as part of `python main.py all`."""
+    connected = _pg_connect("db_save_option_chain_activity")
+    if connected is None:
+        return
+    _psycopg2, execute_values, conn = connected
+    try:
+        with open(OPTION_CHAIN_ACTIVITY_FILE) as f:
+            store = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"db_save_option_chain_activity: couldn't read {OPTION_CHAIN_ACTIVITY_FILE}: {exc} -- nothing to save")
+        conn.close()
+        return
+    rows = []
+    for date_iso, day in store.items():
+        for ticker, contract_rows in (day.get("tickers") or {}).items():
+            if contract_rows:
+                rows.append((date_iso, ticker, json.dumps(contract_rows)))
+    if not rows:
+        print("db_save_option_chain_activity: nothing to save")
+        conn.close()
+        return
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS option_chain_activity ("
+                "date DATE NOT NULL, symbol TEXT NOT NULL, data JSONB NOT NULL, PRIMARY KEY (date, symbol))"
+            )
+            _replace_by_date(cur, "option_chain_activity", rows)
+            execute_values(
+                cur,
+                "INSERT INTO option_chain_activity (date, symbol, data) VALUES %s",
+                rows,
+                template="(%s, %s, %s::jsonb)",
+                page_size=1000,
+            )
+        print(f"db_save_option_chain_activity: saved {len(rows)} row(s) into {DB_NAME}.option_chain_activity")
+    except Exception as exc:
+        print(f"db_save_option_chain_activity: write failed: {exc} -- skipping Postgres mirror")
+    finally:
+        conn.close()
+
+
 def db_save_backtest_history():
     """Upserts BACKTEST_FILE's own per-week ticker breakdown into
     `backtest_history` (see schema.sql: PRIMARY KEY (date, symbol, model),
@@ -3157,6 +3358,10 @@ if __name__ == "__main__":
         download_xbrl(force=_overwrite)
         download_13f(force=_overwrite)
         download_short_interest(force=_overwrite)
+        # download_options() deliberately NOT called here -- explicit
+        # instruction: options download stays out of `all` for now (run it
+        # separately via `python main.py options`). A prior uncommitted
+        # change had wired it in directly; removed.
         # Account performance Flex Query (explicit instruction): same as
         # `python ib_server.py performance` -- IBKR's Flex web service, not IB
         # Gateway -- which also saves the raw statement as Results.xml.
@@ -3175,12 +3380,9 @@ if __name__ == "__main__":
         # db_save_hourly_prices/db_save_sorted_screen_history/
         # db_save_recommendations_history/db_save_backtest_history's own
         # docstrings).
-        db_save()
-        db_save_daily_prices()
-        db_save_hourly_prices()
-        db_save_sorted_screen_history()
-        db_save_recommendations_history()
-        db_save_backtest_history()
+        db_save_all()
+    elif mode == "dbsaveall":
+        db_save_all()
     elif mode == "dbsave":
         db_save()
     elif mode == "dbsavedaily":
@@ -3191,6 +3393,8 @@ if __name__ == "__main__":
         db_save_sorted_screen_history()
     elif mode == "dbsaverecommendationshistory":
         db_save_recommendations_history()
+    elif mode == "dbsaveoptionchain":
+        db_save_option_chain_activity()
     elif mode == "dbsavebacktesthistory":
         db_save_backtest_history()
     elif mode == "download":
@@ -3244,9 +3448,11 @@ if __name__ == "__main__":
         download_backtest()
     elif mode == "eulerpooleps":
         download_eulerpool_eps()
+    elif mode == "options":
+        download_options(force=len(sys.argv) > 2 and sys.argv[2] == "overwrite")
     else:
         sys.exit(
             f"Unknown mode {mode!r}, expected 'all', 'download', 'recalc' ('rescore'), 'prices', 'form4', "
-            "'xbrl', '13f', 'eulerpool', 'eulerpooleps', 'shortinterest', 'ibprices', 'ibhprices', 'yfprices', 'themes', "
-            "'recommendations', 'chat', 'symbol', 'simulations', 'target', or 'backtest'"
+            "'xbrl', '13f', 'eulerpool', 'eulerpooleps', 'shortinterest', 'options', 'ibprices', 'ibhprices', 'yfprices', "
+            "'themes', 'recommendations', 'chat', 'symbol', 'simulations', 'target', or 'backtest'"
         )
