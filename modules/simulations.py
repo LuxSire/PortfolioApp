@@ -87,10 +87,10 @@ For a ticker currently trading at price P0:
    present, or 0% (no signal isn't treated as bad news).
 
    mu_eps averages the DISCOUNTED path, not the raw nominal one (discount
-   everything at a rate, base DISCOUNT_RATE (5%) scaled by the ticker's
-   own beta):
+   everything at a CAPM cost-of-equity rate, RISK_FREE_RATE (4%) plus
+   EQUITY_RISK_PREMIUM (5%) scaled by the ticker's own beta):
 
-     effectiveDiscountRate = DISCOUNT_RATE * clamp(beta, BETA_FLOOR, BETA_CAP)     (beta defaults to 1.0 when missing)
+     effectiveDiscountRate = RISK_FREE_RATE + EQUITY_RISK_PREMIUM * clamp(beta, BETA_FLOOR, BETA_CAP)     (beta defaults to 1.0 when missing)
      discountWeights[i]    = 1 / (1 + effectiveDiscountRate) ** i         (i = 0..4)
      discountedEpsPath[i]  = epsPath[i] * discountWeights[i]
      mu_eps = sum(discountedEpsPath) / sum(discountWeights)
@@ -479,10 +479,10 @@ CAVEATS -- read before trusting a number out of this
   the ticker ends up trading.
 - Treat the output as a probabilistic sanity-check range, not a price
   target.
-- effectiveDiscountRate (DISCOUNT_RATE * clamp(beta, BETA_FLOOR, BETA_CAP))
-  is a simplified CAPM-style stand-in for a real cost-of-equity/WACC
-  estimate, not the real thing -- it has no risk-free-rate or
-  equity-risk-premium term, just a single 5% base scaled by beta, and beta
+- effectiveDiscountRate (RISK_FREE_RATE + EQUITY_RISK_PREMIUM *
+  clamp(beta, BETA_FLOOR, BETA_CAP)) is a proper CAPM cost-of-equity form,
+  but RISK_FREE_RATE/EQUITY_RISK_PREMIUM are still fixed constants (4%/5%),
+  not a live Treasury yield or a time-varying ERP estimate, and beta
   itself (yfinance's 5-year monthly figure) is itself a noisy,
   backward-looking risk estimate. Missing beta (a recent IPO with too
   little trading history to regress one yet, e.g. CBRS) now falls back to
@@ -781,10 +781,18 @@ TARGET_BLEND_WEIGHT_PER_CONSENSUS = 0.10
 # Option C above). Reverted back to industry-multiple-only. PGY/CBRS
 # remain open problems -- worth a narrower, more surgical fix later, not
 # a blanket blend/cap applied to every ticker.
-# Base annual discount rate (explicit instruction), scaled per ticker by
-# its own beta (also explicit instruction) -- see simulate_ticker's own
-# comment for the effective_discount_rate formula.
-DISCOUNT_RATE = 0.05
+# CAPM discount rate: effective_discount_rate = RISK_FREE_RATE + beta *
+# EQUITY_RISK_PREMIUM -- replaces the earlier flat DISCOUNT_RATE * beta
+# form (explicit instruction: that multiplicative version had no
+# risk-free-rate term at all, so a beta-0 ticker discounted at 0% instead
+# of the risk-free rate it should earn regardless of its market
+# correlation). RISK_FREE_RATE (4%) approximates a 10-year Treasury yield;
+# EQUITY_RISK_PREMIUM (5%) is the standard long-run US equity risk premium
+# estimate. beta=1 (average systematic risk) now discounts at 9% instead
+# of the old flat 5% -- see simulate_ticker's own comment for the full
+# effective_discount_rate formula and BETA_FLOOR/BETA_CAP clamp.
+RISK_FREE_RATE = 0.04
+EQUITY_RISK_PREMIUM = 0.05
 # Risk-free rate for simSharpe: ZERO (explicit instruction) -- the book holds a
 # treasury / cash-equivalent allocation, which removes the need to pick a
 # risk-free rate, so Sharpe/Sortino are plain return / risk. Kept as a
@@ -798,6 +806,17 @@ SIM_RF = 0.0
 # beta reading over-discount mu_eps's own 5-year EPS path in step 1.
 BETA_FLOOR = 0.5
 BETA_CAP = 3.0
+
+# LEVERAGE_VOL_K/LEVERAGE_VOL_CAP: convert excess net-debt/revenue (vs.
+# the ticker's own industry/sector peer median -- see combined_vol's own
+# comment in simulate_ticker) into an added relative-vol term, RSS'd
+# alongside epsVolatility/analystDispersion. K=0.05 -> a name carrying 1x
+# more net debt-to-revenue than its peers (e.g. peer median 0.5x, this
+# ticker 1.5x) adds 5pp of combined_vol; capped at 30% so one extreme
+# outlier (CIFR-style, 22x revenue in net debt) can't dominate the whole
+# uncertainty measure on its own.
+LEVERAGE_VOL_K = 0.05
+LEVERAGE_VOL_CAP = 0.30
 
 # ── simulated-path Monte Carlo (SimPrice) ───────────────────────────────────
 # Explicit instruction: alongside the deterministic base case above
@@ -970,6 +989,7 @@ METRIC_KEYS = (
     "forwardPE", "trailingPE", "epsTrend", "revenueGrowth", "earningsGrowth",
     "earningsMarginDelta", "operatingMargin", "grossMargin", "analystDispersion",
     "eulerRevGrowth0y", "eulerRevGrowth1y", "eulerRevGrowth2y", "epsVolatility", "beta",
+    "netDebtToRevenue",
 )
 
 
@@ -1022,6 +1042,24 @@ def _build_peer_pools(data):
         disp = None
         if t_low is not None and t_mean is not None and t_mean > 0 and t_high is not None:
             disp = max(0.0, (t_high - t_low) / (2.0 * t_mean))
+        # Same net-debt-per-share / revenue-per-share construction
+        # simulate_ticker's own leverage_penalty uses (see that variable's
+        # own comment -- net debt, not debtToEquity, since it never
+        # divides by equity so it isn't corrupted by the near-zero/
+        # negative-equity artifact a growth-stage loss-maker's debtToEquity
+        # has). Pooled here so simulate_ticker can rank THIS ticker's
+        # leverage against its own peers (sector-relative), not just feed
+        # the loss-maker margin fallback with its own absolute reading.
+        peer_price = to_float(d.get("price"))
+        peer_ev = to_float(d.get("enterpriseValue"))
+        peer_shares = to_float(d.get("sharesOutstanding"))
+        peer_rev_per_share = to_float(d.get("revenuePerShare"))
+        net_debt_to_rev = None
+        if (
+            peer_ev is not None and peer_shares is not None and peer_shares > 0
+            and peer_price is not None and peer_rev_per_share is not None and peer_rev_per_share > 0
+        ):
+            net_debt_to_rev = (peer_ev / peer_shares - peer_price) / peer_rev_per_share
         values = {
             "forwardPE": pe if pe is not None and pe > 0 else None,
             # Same "no meaningful multiple" exclusion as forwardPE --
@@ -1093,6 +1131,7 @@ def _build_peer_pools(data):
             # median, and the eventual use already clamps to
             # [BETA_FLOOR, BETA_CAP] regardless of source.
             "beta": to_float(d.get("beta")),
+            "netDebtToRevenue": net_debt_to_rev,
         }
         for key, value in values.items():
             if value is None:
@@ -1120,6 +1159,39 @@ def _peer_median(ticker, industry, by_industry, by_group):
     if len(group_vals) >= MIN_PEERS:
         return float(np.median(group_vals)), len(group_vals), "sector"
     return None, len(industry_vals), None
+
+
+def _weighted_peer_median(ticker, sectors, by_industry, by_group):
+    """Multi-industry twin of _peer_median: `sectors` is a ticker's own
+    curated weighted industry split (main.load_sectors/apply_sector_
+    overrides' "sectors" field -- [{"industry": str, "weight": float},
+    ...], weights summing to 1.0; a single-industry ticker is just one
+    entry at weight 1.0, so this collapses to plain _peer_median for
+    every ticker that isn't explicitly split, e.g. AMZN's Internet
+    Retail/Software - Infrastructure blend). Runs _peer_median once per
+    entry and returns the WEIGHT-weighted average of the entries that
+    found a peer value at all (renormalized over just those, so one
+    thinly-covered industry in the split doesn't zero out the others),
+    peer_count summed across entries, and level "blended" when more than
+    one entry contributed else that single entry's own "industry"/
+    "sector" level. (value, peer_count, level) is None/0/None when NOT
+    ONE entry found enough peers -- same "nothing to fall back on"
+    contract _peer_median itself has."""
+    contributions = []
+    total_peers = 0
+    for entry in sectors or []:
+        value, peer_count, level = _peer_median(ticker, entry.get("industry"), by_industry, by_group)
+        total_peers += peer_count
+        if value is not None:
+            contributions.append((value, entry.get("weight") or 0.0, level))
+    if not contributions:
+        return None, total_peers, None
+    weight_sum = sum(w for _, w, _ in contributions)
+    if not weight_sum:
+        return None, total_peers, None
+    blended = sum(v * w for v, w, _ in contributions) / weight_sum
+    level = contributions[0][2] if len(contributions) == 1 else "blended"
+    return blended, total_peers, level
 
 
 def _peer_pe_pool_and_cv(ticker, industry, by_industry, by_group):
@@ -1285,7 +1357,22 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     )
 
     industry = row.get("sector")
+    # This ticker's curated weighted industry split (main.load_sectors/
+    # apply_sector_overrides' "sectors" field, merged onto `row` by
+    # main.download_simulations the same way it already merges
+    # analystConsensus -- NOT a screen_data.csv column) -- falls back to
+    # the single granular `industry` above at weight 1.0 for every ticker
+    # that isn't explicitly split (the common case), so _weighted_peer_
+    # median below always has at least one entry to work from.
+    sectors = row.get("sectors") or ([{"industry": industry, "weight": 1.0}] if industry else [])
     peer_pools = peer_pools if peer_pools is not None else _build_peer_pools(data)
+    # Every _peer_median lookup this function needs, precomputed ONCE here
+    # (blended across `sectors`' weighted industries via
+    # _weighted_peer_median -- see that function's own docstring) instead
+    # of recomputed inline at each of the dozen use sites below scattered
+    # through steps 1-5 of the simulation. `peer[key]` is the same
+    # (value, peer_count, level) tuple _peer_median itself returns.
+    peer = {key: _weighted_peer_median(ticker, sectors, *peer_pools[key]) for key in METRIC_KEYS}
 
     # EPS trend -- same definition screenerFactors.js's own epsTrendParts
     # uses for the Screener's "EPS Trend" column: the average of the
@@ -1357,14 +1444,14 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     # path and forecastReturn, not just the genuinely fast-growing ones.
     margin_distorted = _has_distorted_operating_margin(industry)
 
-    ind_eps_trend, _, _ = _peer_median(ticker, industry, *peer_pools["epsTrend"])
-    ind_euler_rev_growth0y, _, _ = _peer_median(ticker, industry, *peer_pools["eulerRevGrowth0y"])
-    ind_euler_rev_growth, _, _ = _peer_median(ticker, industry, *peer_pools["eulerRevGrowth1y"])
-    ind_euler_rev_growth2y, _, _ = _peer_median(ticker, industry, *peer_pools["eulerRevGrowth2y"])
-    ind_revenue_growth, _, _ = _peer_median(ticker, industry, *peer_pools["revenueGrowth"])
-    ind_earnings_growth, _, _ = _peer_median(ticker, industry, *peer_pools["earningsGrowth"])
-    ind_operating_margin, _, _ = _peer_median(ticker, industry, *peer_pools["operatingMargin"])
-    ind_gross_margin, _, _ = _peer_median(ticker, industry, *peer_pools["grossMargin"])
+    ind_eps_trend, _, _ = peer["epsTrend"]
+    ind_euler_rev_growth0y, _, _ = peer["eulerRevGrowth0y"]
+    ind_euler_rev_growth, _, _ = peer["eulerRevGrowth1y"]
+    ind_euler_rev_growth2y, _, _ = peer["eulerRevGrowth2y"]
+    ind_revenue_growth, _, _ = peer["revenueGrowth"]
+    ind_earnings_growth, _, _ = peer["earningsGrowth"]
+    ind_operating_margin, _, _ = peer["operatingMargin"]
+    ind_gross_margin, _, _ = peer["grossMargin"]
     earnings_growth = to_float(row.get("earningsGrowth"))
 
     # Thin-coverage gate on eulerRevGrowth0y/1y/2y -- explicit instruction
@@ -1550,7 +1637,7 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     # data source on its own. fwd_eps is always available by this point
     # (required at function entry), so there's always something to blend
     # with.
-    industry_pe, peer_n, pe_level = _peer_median(ticker, industry, *peer_pools["forwardPE"])
+    industry_pe, peer_n, pe_level = peer["forwardPE"]
     current_year_eps = to_float(row.get("epsCurrentYear"))
     trailing_pe = to_float(row.get("trailingPE"))
     trailing_eps = (
@@ -1651,7 +1738,7 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     # uses: year 1 = this company's own margin trend, year N = the
     # peer-median margin trend (industryMarginDelta).
     own_margin_delta = to_float(row.get("earningsMarginDelta"))
-    ind_margin_delta, _, _ = _peer_median(ticker, industry, *peer_pools["earningsMarginDelta"])
+    ind_margin_delta, _, _ = peer["earningsMarginDelta"]
     # Both the deterministic and simulated paths now compound years 3+ off
     # a real eps_2 level (see REAL_BASE_BLEND_WEIGHT's own comment), so the
     # margin-trend overlay is scaled consistently by eps_2/eps_2_sim
@@ -2093,12 +2180,13 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     # should be applied to, and stops a rising epsPath from getting full,
     # undiscounted credit for its later, more speculative years.
     #
-    # The rate itself is DISCOUNT_RATE scaled by the ticker's own beta
-    # (explicit instruction) -- same CAPM-style intuition as a proper
-    # cost-of-equity estimate (higher systematic risk -> a dollar of this
-    # ticker's future earnings is worth less today than a dollar of a
-    # low-beta ticker's), addressing the flat-single-rate caveat a plain
-    # DISCOUNT_RATE would otherwise have. beta is screen_data.csv's own
+    # The rate itself is RISK_FREE_RATE + beta * EQUITY_RISK_PREMIUM, a
+    # proper CAPM cost-of-equity form (explicit instruction, replacing an
+    # earlier DISCOUNT_RATE * beta version with no risk-free-rate term) --
+    # higher systematic risk means a dollar of this ticker's future
+    # earnings is worth less today than a dollar of a low-beta ticker's,
+    # but even a beta-0 (zero market correlation) ticker still discounts
+    # at RISK_FREE_RATE, never 0%. beta is screen_data.csv's own
     # column (yfinance's 5-year monthly beta); missing beta falls back to
     # the peer/sector-median beta (see METRIC_KEYS/_build_peer_pools)
     # rather than a flat market-average 1.0 -- confirmed live, CBRS (a
@@ -2114,9 +2202,11 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     # (e.g. PGY's 5.374) would otherwise let a single noisy input swamp
     # mu_eps's own 5-year discounted EPS path.
     beta = to_float(row.get("beta"))
-    industry_beta, _, _ = _peer_median(ticker, industry, *peer_pools["beta"])
+    industry_beta, _, _ = peer["beta"]
     beta_for_discount = beta if beta is not None else (industry_beta if industry_beta is not None else 1.0)
-    effective_discount_rate = DISCOUNT_RATE * max(BETA_FLOOR, min(beta_for_discount, BETA_CAP))
+    effective_discount_rate = RISK_FREE_RATE + EQUITY_RISK_PREMIUM * max(
+        BETA_FLOOR, min(beta_for_discount, BETA_CAP)
+    )
     discount_weights = [1.0 / ((1.0 + effective_discount_rate) ** i) for i in range(len(eps_path))]
     discounted_eps_path = [eps_path[i] * discount_weights[i] for i in range(len(eps_path))]
     # Weighted mean by the SAME discount weights, not a plain mean of
@@ -2259,6 +2349,12 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     # than a Python loop per draw -- the same array-broadcast pattern
     # eps_draws below already uses for its own single terminal draw, just
     # extended across EPS_PROJECTION_YEARS steps instead of one.
+    # Still single-industry (the ticker's PRIMARY/highest-weight entry in
+    # `sectors`), not blended through `peer` above -- this returns a raw
+    # peer VALUES list to resample noise from, not a point median, so a
+    # multi-industry weighted blend has no single well-defined pool to
+    # return here the way _weighted_peer_median's weighted-average does
+    # for every ind_*/industry_* scalar above.
     peer_pe_pool, peer_pe_cv, peer_pe_level = _peer_pe_pool_and_cv(ticker, industry, *peer_pools["trailingPE"])
     # Read once here (needed for the simulated path's per-path g_fwd draw
     # below) and reused again, unchanged, by analyst_dispersion further
@@ -2281,14 +2377,14 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     # inputs' worth of variance -- confirmed live: COKE, with no analyst
     # coverage, had simReturnVol collapse to 2.3% and simSharpe blow up
     # to 18.2 as a direct result).
-    industry_analyst_dispersion, _, _ = _peer_median(ticker, industry, *peer_pools["analystDispersion"])
+    industry_analyst_dispersion, _, _ = peer["analystDispersion"]
     # Industry/sector-median epsVolatility -- the fallback eps_vol below
     # uses in place of the flat FALLBACK_EPS_REL_STDEV when THIS ticker
     # has no epsVolatility of its own on file (see that assignment's own
     # comment on why a flat floor understates a genuinely volatile
     # foreign-issuer name like TSM, which has no SEC XBRL data at all to
     # compute its own reading from).
-    industry_eps_vol, _, _ = _peer_median(ticker, industry, *peer_pools["epsVolatility"])
+    industry_eps_vol, _, _ = peer["epsVolatility"]
 
     # --- EPS-uncertainty scale (epsVolatility (+) analyst price-target
     # dispersion, RSS) -------------------------------------------------------
@@ -2350,8 +2446,31 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     # own value (or None) it already had.
     if thin_coverage and industry_analyst_dispersion is not None:
         analyst_dispersion = industry_analyst_dispersion
-    combined_vol = (math.sqrt(eps_vol ** 2 + analyst_dispersion ** 2)
-                    if analyst_dispersion is not None else eps_vol)
+    # Sector-relative leverage, a THIRD independent uncertainty source
+    # RSS'd alongside eps_vol/analyst_dispersion (explicit instruction) --
+    # a name carrying materially more net debt (relative to revenue) than
+    # its own peer group faces a real, additional source of earnings
+    # unpredictability (debt service eating into a bad year's cash flow,
+    # covenant/refinancing risk) that neither epsVolatility (backward-
+    # looking EPS history) nor analystDispersion (price-target disagreement)
+    # necessarily prices in on its own. Reuses the SAME net_debt_to_revenue
+    # construction as leverage_penalty above (net debt / revenue, immune to
+    # the equity-denominator artifact that makes raw debtToEquity unusable
+    # for a growth-stage loss-maker -- see that variable's own comment) and
+    # the SAME industry-then-sector peer pool every other metric here uses.
+    # Only the EXCESS over the peer median adds uncertainty -- a BELOW-
+    # average net-debt/revenue name isn't "more certain," it's simply not
+    # penalized, same one-sided treatment leverage_penalty itself uses.
+    # Capped at LEVERAGE_VOL_CAP so one extreme outlier (e.g. CIFR, 22x
+    # revenue in net debt) can't single-handedly dominate combined_vol the
+    # way an unbounded term would.
+    industry_net_debt_to_revenue, _, _ = peer["netDebtToRevenue"]
+    leverage_vol = 0.0
+    if net_debt_to_revenue is not None and industry_net_debt_to_revenue is not None:
+        leverage_excess = max(0.0, net_debt_to_revenue - industry_net_debt_to_revenue)
+        leverage_vol = min(LEVERAGE_VOL_K * leverage_excess, LEVERAGE_VOL_CAP)
+    combined_vol = (math.sqrt(eps_vol ** 2 + analyst_dispersion ** 2 + leverage_vol ** 2)
+                    if analyst_dispersion is not None else math.sqrt(eps_vol ** 2 + leverage_vol ** 2))
     sigma_eps = combined_vol * abs(mu_eps)
     confidence = 1.0 / (1.0 + combined_vol)
 
