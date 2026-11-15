@@ -818,6 +818,19 @@ BETA_CAP = 3.0
 LEVERAGE_VOL_K = 0.05
 LEVERAGE_VOL_CAP = 0.30
 
+# STALE_PRICE_RATIO/STALE_VOL_K/STALE_VOL_CAP: convert how far currentPrice
+# has fallen below targetLowPrice (vs. the STALE_PRICE_RATIO threshold --
+# see combined_vol's own comment) into an added relative-vol term, RSS'd
+# alongside epsVolatility/analystDispersion/leverage_vol. A ticker at
+# EXACTLY 50% of its analyst floor (ratio 0.5) adds 0 -- the threshold
+# itself, not the floor -- below that, K=0.5 -> a ticker at 19% of its
+# floor (CDNL, excess = 0.5 - 0.19 = 0.31) adds ~15.5pp of combined_vol;
+# capped at 40% so a near-zero ratio (price collapsed to a few % of even
+# the bear case) can't dominate the whole uncertainty measure on its own.
+STALE_PRICE_RATIO = 0.5
+STALE_VOL_K = 0.5
+STALE_VOL_CAP = 0.40
+
 # ── simulated-path Monte Carlo (SimPrice) ───────────────────────────────────
 # Explicit instruction: alongside the deterministic base case above
 # (unchanged, still forecastPrice/forecastReturn), simulate a full EPS path
@@ -2469,8 +2482,37 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     if net_debt_to_revenue is not None and industry_net_debt_to_revenue is not None:
         leverage_excess = max(0.0, net_debt_to_revenue - industry_net_debt_to_revenue)
         leverage_vol = min(LEVERAGE_VOL_K * leverage_excess, LEVERAGE_VOL_CAP)
-    combined_vol = (math.sqrt(eps_vol ** 2 + analyst_dispersion ** 2 + leverage_vol ** 2)
-                    if analyst_dispersion is not None else math.sqrt(eps_vol ** 2 + leverage_vol ** 2))
+    # Stale-estimate risk, a FOURTH independent uncertainty source RSS'd
+    # in alongside eps_vol/analyst_dispersion/leverage_vol (explicit
+    # instruction) -- when currentPrice has already fallen well below even
+    # the LOWEST analyst target, the whole target range (and, typically,
+    # forwardEps set alongside it at the same initiation/estimate date)
+    # is almost certainly stale, not a genuine "huge upside" signal:
+    # no analyst's bear case assumed the stock would fall this far.
+    # Confirmed live: CDNL (IPO'd 2025-12-10, 3 analysts) has
+    # targetLowPrice=$34 against a currentPrice of $6.46 -- 19% of even
+    # the bear case -- with forwardEps ($2.29) set at the same stale
+    # initiation report; 117 tickers universe-wide trip the same
+    # price-vs-targetLow test. Widens the distribution (RSS term) rather
+    # than overriding forwardEps/the target blend outright (explicit
+    # instruction) -- the stale target may still carry SOME signal, so
+    # this flags it as less trustworthy rather than discarding it, the
+    # same "degrade gracefully" philosophy thin_coverage's own fallback
+    # already uses for analyst_dispersion. Only the EXCESS below
+    # STALE_PRICE_RATIO adds uncertainty -- a ticker trading comfortably
+    # inside its analyst range isn't "more certain," it's simply not
+    # penalized, same one-sided treatment leverage_vol itself uses.
+    stale_vol = 0.0
+    if target_low_price is not None and target_low_price > 0 and current_price is not None:
+        price_vs_target_low = current_price / target_low_price
+        stale_excess = max(0.0, STALE_PRICE_RATIO - price_vs_target_low)
+        stale_vol = min(STALE_VOL_K * stale_excess, STALE_VOL_CAP)
+    combined_vol = math.sqrt(
+        eps_vol ** 2
+        + (analyst_dispersion ** 2 if analyst_dispersion is not None else 0.0)
+        + leverage_vol ** 2
+        + stale_vol ** 2
+    )
     sigma_eps = combined_vol * abs(mu_eps)
     confidence = 1.0 / (1.0 + combined_vol)
 
