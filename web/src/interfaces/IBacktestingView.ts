@@ -132,6 +132,12 @@ export interface BacktestTicker {
   group: GroupKey
   blockedBy: GateReason[]
   sector: string | null // granular industry, straight from that week's sorted_screen.csv row
+  // Curated multi-industry split (symbols.json's "sectors" field, e.g.
+  // SPOT's Communication Services / Technology blend), when this ticker
+  // has one -- see sectorGroups.js's sectorWeights/Python twin
+  // modules/sector_groups.sector_weights. null/missing for the common
+  // single-industry case (sectorWeights falls back to `sector` above).
+  sectors?: { industry: string; weight: number }[] | null
   return: number // position P&L, same sign convention as GroupStats.return
   // 0 (best)..1 (worst) score percentile that week -- null when it
   // couldn't be reconstructed (see modules/backtest.py's own `pct`

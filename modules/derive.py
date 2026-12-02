@@ -1128,6 +1128,11 @@ def reconcile_peg_ratio(data):
 EPS_OUTLIER_SIGMA = 6.0
 EPS_OUTLIER_MAX_PASSES = 3
 SEC_OUTLIER_REFERENCE_YEARS = 5
+# Four near-cancelling quarterly EPS values (e.g. 0.11+0.16+0.10-0.37) can
+# sum to a tiny float like 1e-17 instead of exactly 0 due to floating-point
+# rounding -- well below any real cent of EPS, so treated as "effectively
+# zero" rather than a genuine (if tiny) positive TTM.
+TTM_EPS_EPSILON = 1e-6
 
 
 def reconcile_trailing_eps(data, raw_stmts, xbrl=None):
@@ -1242,13 +1247,21 @@ def reconcile_trailing_eps(data, raw_stmts, xbrl=None):
         ttm_eps = sum(cleaned)
         row["trailingEps"] = round(ttm_eps, 6)
         price = to_float(row.get("price"))
-        if price is not None and ttm_eps > 0:
+        # TTM_EPS_EPSILON guards against near-cancelling quarters (e.g.
+        # 0.11+0.16+0.10-0.37) landing on a tiny float like 1e-17 instead
+        # of exactly 0 due to floating-point rounding -- confirmed live,
+        # STAA: that exact sum divided into price produced a trailingPE of
+        # 1.78e18. A genuinely-near-zero TTM is just as meaningless for
+        # trailingPE as a negative one, hence the same "leave it alone"
+        # treatment below rather than only checking <= 0.
+        if price is not None and ttm_eps > TTM_EPS_EPSILON:
             row["trailingPE"] = round(price / ttm_eps, 6)
-        elif ttm_eps <= 0:
-            # A <= 0 TTM EPS makes trailingPE meaningless (same convention
-            # as every other "prev <= 0" guard in this file) -- leave
-            # whatever trailingPE was already set to rather than compute a
-            # nonsensical negative or infinite multiple.
+        elif ttm_eps <= TTM_EPS_EPSILON:
+            # A <= 0 (or negligibly-above-0) TTM EPS makes trailingPE
+            # meaningless (same convention as every other "prev <= 0"
+            # guard in this file) -- leave whatever trailingPE was already
+            # set to rather than compute a nonsensical negative or
+            # infinite multiple.
             pass
 
 

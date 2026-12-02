@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { IB_SCORING_FORMULA_URL } from '../ibStream'
-import type { FactorCorrelation, ScoringFactor } from '../interfaces/IScoringView'
+import type { CompositeIC, FactorCorrelation, ScoringFactor } from '../interfaces/IScoringView'
 
 function fmtPct(weight: number): string {
   return `${Math.round(weight * 1000) / 10}%`
@@ -10,30 +10,25 @@ function fmtPct(weight: number): string {
 // Spearman rank IC (GET /api/scoring-formula's ic, see
 // modules.backtest.factor_rank_ic) -- "--" when the backtest hasn't
 // accumulated enough observations for this factor yet, not a true 0.
-function fmtIc(ic: number | null): string {
-  if (ic === null) return '--'
+function fmtIc(ic: number | null | undefined): string {
+  if (ic === null || ic === undefined) return '--'
   return `${ic >= 0 ? '+' : ''}${ic.toFixed(3)}`
 }
 
-const IC_MODEL_ORDER = ['Standard', 'Financials', 'Utilities', 'RealEstate', 'Growth']
+// One-sample t-test on icMonthly's per-week IC values (see
+// IScoringView.ts's own comment) -- |t| >= ~2 is the usual bar for
+// "probably not noise" at this sample size.
+function fmtT(t: number | null | undefined): string {
+  if (t === null || t === undefined) return '--'
+  return `${t >= 0 ? '+' : ''}${t.toFixed(2)}`
+}
+
+const IC_MODEL_ORDER = ['Standard', 'Financials', 'Utilities', 'Growth']
 const IC_MODEL_LABEL: Record<string, string> = {
   Standard: 'Standard',
   Financials: 'Financials',
   Utilities: 'Utilities',
-  RealEstate: 'Real Estate',
   Growth: 'Growth',
-}
-
-// Tooltip text for the Backtest IC cell: the same Spearman rank IC broken
-// down per scoring model (see IScoringView.ts's icByModel) -- a factor can
-// read fine pooled across all five models while being dead, or much
-// stronger, inside just one sector's own weight column.
-function icByModelTitle(f: ScoringFactor): string {
-  const lines = IC_MODEL_ORDER.map((model) => {
-    const entry = f.icByModel?.[model]
-    return `${IC_MODEL_LABEL[model]}: ${fmtIc(entry?.ic ?? null)}`
-  })
-  return `Total: ${fmtIc(f.ic)}\n${lines.join('\n')}`
 }
 
 // Same Spearman formatting as fmtIc, for a factor-vs-factor correlation
@@ -60,12 +55,11 @@ function corrCellStyle(c: number | null): CSSProperties {
 // everything outside the special columns below, Financials for a
 // Financials-sector ticker (banks, insurers, asset managers, capital
 // markets -- see scoring.is_financials_sector), Utilities for a
-// Utilities-sector ticker (see scoring.is_utilities_sector), Real Estate
-// for a Real-Estate-sector ticker (see scoring.is_real_estate_sector),
-// and Growth for a ticker outside those three sectors that is
-// high-growth but pre-profitability -- revenueGrowth > 20% AND a
-// negative current EV/EBITDA (see scoring.is_growth_cohort). The sector
-// columns take precedence over Growth when a ticker matches both.
+// Utilities-sector ticker (see scoring.is_utilities_sector), and Growth
+// for a ticker outside those two sectors that is high-growth but
+// pre-profitability -- revenueGrowth > 20% AND a negative current
+// EV/EBITDA (see scoring.is_growth_cohort). The sector columns take
+// precedence over Growth when a ticker matches both.
 //
 // Each row is one scoring factor; a few blend more than one signal
 // internally. "Simulations (sim return)" ranks on the Monte Carlo
@@ -98,6 +92,7 @@ function corrCellStyle(c: number | null): CSSProperties {
 export default function ScoringFormulaTable() {
   const [factors, setFactors] = useState<ScoringFactor[] | null>(null)
   const [correlation, setCorrelation] = useState<FactorCorrelation | null>(null)
+  const [composite, setComposite] = useState<CompositeIC | null>(null)
   const [error, setError] = useState(false)
 
   useEffect(() => {
@@ -106,6 +101,7 @@ export default function ScoringFormulaTable() {
       .then((d) => {
         setFactors(d.factors || [])
         setCorrelation(d.correlation ?? null)
+        setComposite(d.composite ?? null)
       })
       .catch(() => setError(true))
   }, [])
@@ -113,16 +109,27 @@ export default function ScoringFormulaTable() {
   const standardTotal = factors?.reduce((s, f) => s + f.standardWeight, 0) ?? 0
   const financialsTotal = factors?.reduce((s, f) => s + f.financialsWeight, 0) ?? 0
   const utilitiesTotal = factors?.reduce((s, f) => s + f.utilitiesWeight, 0) ?? 0
-  const realEstateTotal = factors?.reduce((s, f) => s + f.realEstateWeight, 0) ?? 0
   const growthTotal = factors?.reduce((s, f) => s + f.growthWeight, 0) ?? 0
   // Sum, not average -- a quick eyeball of the table's overall signal
   // strength (null ICs, not yet backtested, don't count toward it).
   const totalIc = factors?.reduce((s, f) => s + (f.ic ?? 0), 0) ?? null
+  // Same flat sum, for the IC (1mo) column -- see totalIc's own comment.
+  const totalIcMonthly = factors?.reduce((s, f) => s + (f.icMonthly?.ic ?? 0), 0) ?? null
   // Standard model's weight * each factor's own IC, summed -- how much of
   // the Standard column's signal is actually backed by a tested factor,
   // as opposed to the flat factor-count sum above (totalIc) which ignores
   // weight entirely, or standardTotal above which ignores IC entirely.
   const standardWeightedIc = factors?.reduce((s, f) => s + f.standardWeight * (f.ic ?? 0), 0) ?? null
+  // Per-model IC sums (same "flat sum of each factor's own IC" shape as
+  // totalIc above, just read from icByModel instead of the pooled-across-
+  // every-model f.ic) -- explicit instruction: the pooled total can hide a
+  // factor (or a whole model) that's backwards in one sector while fine
+  // everywhere else, exactly what surfaced forecast_return/sim_sharpe_ratio
+  // reading negative in Growth despite a positive pooled total.
+  const totalIcByModel: Record<string, number | null> = {}
+  for (const model of IC_MODEL_ORDER) {
+    totalIcByModel[model] = factors?.reduce((s, f) => s + (f.icByModel?.[model]?.ic ?? 0), 0) ?? null
+  }
 
   return (
     <>
@@ -148,10 +155,6 @@ export default function ScoringFormulaTable() {
             <span className="l">utilities score total</span>
           </div>
           <div className="stat">
-            <span className="n num">{fmtPct(realEstateTotal)}</span>
-            <span className="l">real estate score total</span>
-          </div>
-          <div className="stat">
             <span className="n num">{fmtPct(growthTotal)}</span>
             <span className="l">growth score total</span>
           </div>
@@ -174,24 +177,36 @@ export default function ScoringFormulaTable() {
                 <th>Standard</th>
                 <th>Financials</th>
                 <th>Utilities</th>
-                <th>Real Estate</th>
                 <th>Growth</th>
-                <th title="Information Coefficient: the Spearman rank correlation between this factor's rank and the ticker's actual forward return, pooled across every archived weekly backtest snapshot. Positive = ranked better actually did better. Hover a row's value for the per-model breakdown.">
-                  IC
+                <th title="Information Coefficient: the Spearman rank correlation between this factor's rank and the ticker's actual forward return, pooled across every archived weekly backtest snapshot and every scoring model. Positive = ranked better actually did better.">
+                  IC (total)
                 </th>
+                <th title="One-sample t-test on IC (total)'s own per-week tail-weighted values. Roughly |t| >= 2 is the usual bar for 'probably not noise' at this sample size.">
+                  t (total)
+                </th>
+                <th title="Same factor, but IC at a ~1-month forward hold instead of 1 week, averaged within each week first rather than pooled across weeks (see IScoringView.ts's icMonthly comment) -- NOT directly comparable to IC (total).">
+                  IC (1mo)
+                </th>
+                <th title="One-sample t-test on IC (1mo)'s own per-week values. Roughly |t| >= 2 is the usual bar for 'probably not noise' at this sample size.">
+                  t (1mo)
+                </th>
+                {IC_MODEL_ORDER.map((model) => (
+                  <th key={model} title={`${IC_MODEL_LABEL[model]}'s own IC -- same Spearman rank correlation, but only the observations where this ticker was scored under the ${IC_MODEL_LABEL[model]} weight column that week (see scoring.score_rows). Can read fine pooled (IC total) while being backwards inside just one model's own column.`}>
+                    IC ({IC_MODEL_LABEL[model]})
+                  </th>
+                ))}
               </tr>
             </thead>
             <tbody>
               {factors.map((f) => {
                 const financialsChanged = f.standardWeight !== f.financialsWeight
                 const utilitiesChanged = f.standardWeight !== f.utilitiesWeight
-                const realEstateChanged = f.standardWeight !== f.realEstateWeight
                 const growthChanged = f.standardWeight !== f.growthWeight
                 return (
                   <tr
                     key={f.key}
                     className={
-                      financialsChanged || utilitiesChanged || realEstateChanged || growthChanged
+                      financialsChanged || utilitiesChanged || growthChanged
                         ? 'scoring-row-changed'
                         : undefined
                     }
@@ -200,14 +215,33 @@ export default function ScoringFormulaTable() {
                     <td className="num">{fmtPct(f.standardWeight)}</td>
                     <td className={`num${financialsChanged ? ' scoring-weight-changed' : ''}`}>{fmtPct(f.financialsWeight)}</td>
                     <td className={`num${utilitiesChanged ? ' scoring-weight-changed' : ''}`}>{fmtPct(f.utilitiesWeight)}</td>
-                    <td className={`num${realEstateChanged ? ' scoring-weight-changed' : ''}`}>{fmtPct(f.realEstateWeight)}</td>
                     <td className={`num${growthChanged ? ' scoring-weight-changed' : ''}`}>{fmtPct(f.growthWeight)}</td>
-                    <td
-                      className={`num${f.ic !== null && f.ic < 0 ? ' bad' : f.ic !== null && f.ic > 0 ? ' good' : ''}`}
-                      title={icByModelTitle(f)}
-                    >
+                    <td className={`num${f.ic !== null && f.ic < 0 ? ' bad' : f.ic !== null && f.ic > 0 ? ' good' : ''}`}>
                       {fmtIc(f.ic)}
                     </td>
+                    <td
+                      className={`num${f.icT != null && Math.abs(f.icT) >= 2 ? (f.icT > 0 ? ' good' : ' bad') : ''}`}
+                      title={f.icObservations != null ? `n=${f.icObservations} weeks` : undefined}
+                    >
+                      {fmtT(f.icT)}
+                    </td>
+                    <td className={`num${f.icMonthly?.ic != null && f.icMonthly.ic < 0 ? ' bad' : f.icMonthly?.ic != null && f.icMonthly.ic > 0 ? ' good' : ''}`}>
+                      {fmtIc(f.icMonthly?.ic ?? null)}
+                    </td>
+                    <td
+                      className={`num${f.icMonthly?.t != null && Math.abs(f.icMonthly.t) >= 2 ? (f.icMonthly.t > 0 ? ' good' : ' bad') : ''}`}
+                      title={f.icMonthly?.icObservations != null ? `n=${f.icMonthly.icObservations} weeks` : undefined}
+                    >
+                      {fmtT(f.icMonthly?.t ?? null)}
+                    </td>
+                    {IC_MODEL_ORDER.map((model) => {
+                      const modelIc = f.icByModel?.[model]?.ic ?? null
+                      return (
+                        <td key={model} className={`num${modelIc !== null && modelIc < 0 ? ' bad' : modelIc !== null && modelIc > 0 ? ' good' : ''}`}>
+                          {fmtIc(modelIc)}
+                        </td>
+                      )
+                    })}
                   </tr>
                 )
               })}
@@ -218,16 +252,28 @@ export default function ScoringFormulaTable() {
                 <td className="num">{fmtPct(standardTotal)}</td>
                 <td className="num">{fmtPct(financialsTotal)}</td>
                 <td className="num">{fmtPct(utilitiesTotal)}</td>
-                <td className="num">{fmtPct(realEstateTotal)}</td>
                 <td className="num">{fmtPct(growthTotal)}</td>
                 <td className={`num${totalIc !== null && totalIc < 0 ? ' bad' : totalIc !== null && totalIc > 0 ? ' good' : ''}`}>
                   {fmtIc(totalIc)}
                 </td>
+                <td title="A t-stat isn't meaningful summed across factors (unlike IC, which is a flat sum by design) -- left blank, same as t (1mo) below.">--</td>
+                <td className={`num${totalIcMonthly !== null && totalIcMonthly < 0 ? ' bad' : totalIcMonthly !== null && totalIcMonthly > 0 ? ' good' : ''}`}>
+                  {fmtIc(totalIcMonthly)}
+                </td>
+                <td />
+                {IC_MODEL_ORDER.map((model) => {
+                  const modelTotal = totalIcByModel[model]
+                  return (
+                    <td key={model} className={`num${modelTotal !== null && modelTotal < 0 ? ' bad' : modelTotal !== null && modelTotal > 0 ? ' good' : ''}`}>
+                      {fmtIc(modelTotal)}
+                    </td>
+                  )
+                })}
               </tr>
               <tr>
                 <td
                   className="col-left"
-                  colSpan={6}
+                  colSpan={5}
                   title="Each factor's Standard-column weight times its own IC, summed -- how much of the Standard model's score is actually backed by tested signal, as opposed to the row above (flat IC sum, ignores weight) or the weight-total row (ignores IC entirely)."
                 >
                   Standard weighted IC (weight × IC, summed)
@@ -235,7 +281,45 @@ export default function ScoringFormulaTable() {
                 <td className={`num${standardWeightedIc !== null && standardWeightedIc < 0 ? ' bad' : standardWeightedIc !== null && standardWeightedIc > 0 ? ' good' : ''}`}>
                   {fmtIc(standardWeightedIc)}
                 </td>
+                <td colSpan={3 + IC_MODEL_ORDER.length} />
               </tr>
+              {composite && (
+                <tr
+                  title="The backtest's own COMBINED ranking (score_rows' weighted sum of that week's factor ranks, same weight column a ticker's sector/cohort picks) re-paired against actual forward return, rather than any one factor in isolation -- what the flat per-factor IC sums above can't show, since they ignore both the weights and the ranking's own diversification across factors."
+                >
+                  <td className="col-left" colSpan={5}>
+                    Composite score IC (weighted combination of factors, backtested)
+                  </td>
+                  <td className={`num${composite.ic !== null && composite.ic < 0 ? ' bad' : composite.ic !== null && composite.ic > 0 ? ' good' : ''}`}>
+                    {fmtIc(composite.ic)}
+                  </td>
+                  <td
+                    className={`num${composite.icT != null && Math.abs(composite.icT) >= 2 ? (composite.icT > 0 ? ' good' : ' bad') : ''}`}
+                    title={composite.icObservations != null ? `n=${composite.icObservations} weeks` : undefined}
+                  >
+                    {fmtT(composite.icT)}
+                  </td>
+                  <td
+                    className={`num${composite.icMonthly.ic !== null && composite.icMonthly.ic < 0 ? ' bad' : composite.icMonthly.ic !== null && composite.icMonthly.ic > 0 ? ' good' : ''}`}
+                  >
+                    {fmtIc(composite.icMonthly.ic)}
+                  </td>
+                  <td
+                    className={`num${composite.icMonthly.t !== null && Math.abs(composite.icMonthly.t) >= 2 ? (composite.icMonthly.t > 0 ? ' good' : ' bad') : ''}`}
+                    title={composite.icMonthly.icObservations != null ? `n=${composite.icMonthly.icObservations} weeks` : undefined}
+                  >
+                    {fmtT(composite.icMonthly.t)}
+                  </td>
+                  {IC_MODEL_ORDER.map((model) => {
+                    const modelIc = composite.icByModel?.[model]?.ic ?? null
+                    return (
+                      <td key={model} className={`num${modelIc !== null && modelIc < 0 ? ' bad' : modelIc !== null && modelIc > 0 ? ' good' : ''}`}>
+                        {fmtIc(modelIc)}
+                      </td>
+                    )
+                  })}
+                </tr>
+              )}
             </tfoot>
           </table>
         </div>

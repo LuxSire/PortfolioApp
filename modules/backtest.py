@@ -90,6 +90,7 @@ its own ``count``.
 import csv
 import glob
 import json
+import math
 import os
 import re
 import statistics
@@ -98,10 +99,13 @@ from datetime import date, datetime, timedelta, timezone
 from modules import derive
 from modules.scoring import (
     FACTOR_WEIGHTS,
+    FINANCIALS_WEIGHTS,
+    GROWTH_WEIGHTS,
+    STANDARD_WEIGHTS,
+    UTILITIES_WEIGHTS,
     compute_factor_ranks,
     is_financials_sector,
     is_growth_cohort,
-    is_real_estate_sector,
     is_utilities_sector,
     rating_for_percentile,
     score_rows,
@@ -599,10 +603,27 @@ def _daily_series(members, records):
     (the leg-balanced rule): their P&L increments are summed first, then
     rebased the same way. A date a position has no bar for carries its
     previous cumulative value. None when the week has no positions with a
-    price path."""
+    price path.
+
+    A mid-week market holiday (Thanksgiving, Good Friday, ...) has no price
+    bar at all, so it would otherwise be silently skipped from `dates` --
+    not shown as a 0 day, just absent, which reads as a gap rather than
+    "the market was closed" (explicit instruction, 2026-12-02: always a 0,
+    never skipped). `axis` below is widened to every weekday between the
+    first and last trading day actually observed; a weekday missing from
+    the real trading-day axis gets 0.0 spliced into every series (true
+    weekends are never introduced, since the widening is weekday-only)."""
     axis = max((list(r["cumByDate"]) for r in records if r.get("cumByDate")), key=len, default=[])
     if not axis:
         return None
+    full_axis = []
+    d = date.fromisoformat(axis[0])
+    end = date.fromisoformat(axis[-1])
+    while d <= end:
+        if d.weekday() < 5:
+            full_axis.append(d.isoformat())
+        d += timedelta(days=1)
+    axis = full_axis
 
     def cum_at(rec, day):
         value = 0.0
@@ -713,6 +734,7 @@ def _summarize(records):
                 "group": r["group"],
                 "blockedBy": r["blockedBy"],
                 "sector": r.get("sector"),
+                "sectors": r.get("sectors"),
                 "return": round(r["pnl"], 6),
                 "pct": r["pct"],
             }
@@ -1023,13 +1045,40 @@ def _load_ticker_themes():
         return {}
 
 
+_SYMBOLS_FILE = "symbols.json"
+
+
+def _load_ticker_sectors():
+    """{ticker: [{"industry", "weight"}, ...]} for every active symbol
+    with a curated multi-industry split (e.g. SPOT's Communication
+    Services / Technology blend) -- same data main.load_sectors reads,
+    duplicated here (no shared layer for this app's own
+    Python-module/script boundary, same reasoning as every other
+    "kept in sync by hand" duplication in this codebase). Applied to
+    EVERY archived weekly snapshot, including past ones -- this only
+    relabels which broad sector group(s) a ticker's OWN unchanged price
+    history/pnl rolls up into, not the pnl itself, so using today's
+    curated split retroactively is a label correction, not a rewrite of
+    history."""
+    try:
+        with open(_SYMBOLS_FILE) as f:
+            symbols = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return {
+        s["symbol"].strip().upper(): s["sectors"]
+        for s in symbols
+        if s.get("active") == 1 and s.get("symbol") and s.get("sectors")
+    }
+
+
 def _entry_rule_overlay(current_records, rows_by_ticker, paths, ohlc, sigmas, intra=None, cut=None):
     """{"trades": [...], "count", "buys", "sells", "contribution", "daily":
     {date: increment}} for one week, or None when nothing triggered. See the
     block comment above for the rules. `cut` (None = the 10% portfolio, or
     RESTRICTED_PCT_4/_2) restricts the portfolio AND the entry candidates to
     that percentile cut, so the 5% / 2.5% portfolios get their own entries."""
-    from modules.sector_groups import get_sector_group
+    from modules.sector_groups import sector_weights
 
     def in_cut(r):
         if cut is None:
@@ -1060,13 +1109,20 @@ def _entry_rule_overlay(current_records, rows_by_ticker, paths, ohlc, sigmas, in
     sector_net, industry_net, theme_net = {}, {}, {}
     for leg, sgn in ((longs, 1.0), (shorts, -1.0)):
         for r in leg:
-            ind = rows_by_ticker.get(r["ticker"], {}).get("sector") or ""
+            row = rows_by_ticker.get(r["ticker"], {})
+            ind = row.get("sector") or ""
             w = sgn / len(leg)
             for th in themes.get(r["ticker"], []):
                 theme_net[th] = theme_net.get(th, 0.0) + w
             industry_net[ind] = industry_net.get(ind, 0.0) + w
-            sg = get_sector_group(ind)
-            sector_net[sg] = sector_net.get(sg, 0.0) + w
+            # A ticker with a curated multi-industry split (e.g. SPOT's
+            # Communication Services / Technology blend -- see
+            # sector_groups.sector_weights) contributes its net weight
+            # fractionally to EACH group it straddles, rather than being
+            # assigned wholly to one; weights sum to 1.0 per ticker so
+            # this doesn't change total gross exposure.
+            for sg, sw in sector_weights(row).items():
+                sector_net[sg] = sector_net.get(sg, 0.0) + w * sw
 
     trades = []
     for r in current_records:
@@ -1087,8 +1143,10 @@ def _entry_rule_overlay(current_records, rows_by_ticker, paths, ohlc, sigmas, in
             continue
         if (is_long and not buy_ok) or (not is_long and not sell_ok):
             continue
-        ind = rows_by_ticker.get(r["ticker"], {}).get("sector") or ""
-        sec_w, ind_w = sector_net.get(get_sector_group(ind), 0.0), industry_net.get(ind, 0.0)
+        row = rows_by_ticker.get(r["ticker"], {})
+        ind = row.get("sector") or ""
+        ind_w = industry_net.get(ind, 0.0)
+        sec_w = sum(sw * sector_net.get(sg, 0.0) for sg, sw in sector_weights(row).items())
         if is_long and (sec_w > ENTRY_SECTOR_NET_LIMIT or ind_w > ENTRY_INDUSTRY_NET_LIMIT):
             continue
         if not is_long and (sec_w < -ENTRY_SECTOR_NET_LIMIT or ind_w < -ENTRY_INDUSTRY_NET_LIMIT_SHORT):
@@ -1229,6 +1287,12 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
     with open(csv_path, newline="") as f:
         rows = list(csv.DictReader(f))
 
+    ticker_sectors = _load_ticker_sectors()
+    for row in rows:
+        sectors = ticker_sectors.get((row.get("ticker") or "").strip().upper())
+        if sectors:
+            row["sectors"] = sectors
+
     # Equity REITs on FFO per share (derive.reconcile_reit_ffo), using only the fiscal years
     # that were public by this week -- the snapshots themselves still carry GAAP EPS.
     _apply_reit_ffo_asof(rows, screen_date)
@@ -1331,6 +1395,7 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
                 "group": group,
                 "blockedBy": reasons,
                 "sector": row.get("sector") or None,
+                "sectors": row.get("sectors"),
                 "pnl": cum[-1],
                 # cumByDate is keyed off path[1:] only (not path[0], the
                 # baseline bar) -- for a fresh entry, path[1] is Monday's own
@@ -1417,8 +1482,6 @@ def _scoring_model(row):
         return "Financials"
     if is_utilities_sector(sector):
         return "Utilities"
-    if is_real_estate_sector(sector):
-        return "RealEstate"
     if is_growth_cohort(row):
         return "Growth"
     return "Standard"
@@ -1502,28 +1565,47 @@ def _week_factor_ranks(week_iso, csv_path, daily_history):
     return ranks_by_factor, scorable
 
 
-def _week_factor_observations(week_iso, csv_path, closes, daily_history):
+def _week_factor_observations(
+    week_iso, csv_path, closes, daily_history, hold_days=None, exit_window_days=12, require_full_hold=False
+):
     """[(factor_rank_0_to_1, forward_return, model), ...] for every (scored
     ticker, factor) pair in this one week's archived snapshot, reusing the
-    same price path (_window_series, 5-trading-day hold starting the first
-    session after the screen date) the rest of the backtest prices every
-    position with -- so "forward return" here means exactly what it means
-    everywhere else in this file, not a separate close-to-close shortcut.
-    Ranks come from _week_factor_ranks (see its own docstring for the
-    reconstruction/caveats)."""
+    same price path (_window_series, a hold_days-trading-day hold starting
+    the first session after the screen date) the rest of the backtest
+    prices every position with -- so "forward return" here means exactly
+    what it means everywhere else in this file, not a separate
+    close-to-close shortcut. Ranks come from _week_factor_ranks (see its
+    own docstring for the reconstruction/caveats).
+
+    hold_days/exit_window_days default to HOLDING_TRADING_DAYS/12 (the
+    backtest's own 5-trading-day weekly hold, require_full_hold=False --
+    a short/partial path, e.g. the most recent week with only a few
+    sessions elapsed so far, still counts on whatever's available) --
+    factor_rank_ic_monthly passes a wider pair (21 trading days / 40
+    calendar days) AND require_full_hold=True instead, to measure the same
+    factors over a ~1-month horizon rather than 1 week: a month-long hold
+    that got cut short by the data not having caught up yet would be a
+    PARTIAL return mislabeled as a full month's, not a like-for-like
+    comparison across weeks the way a slightly-short weekly hold already
+    tolerates, so those get dropped outright rather than counted short.
+    exit_window_days just needs to be wide enough in CALENDAR days to
+    contain hold_days TRADING days, with some slack for weekends/
+    holidays."""
+    hold_days = HOLDING_TRADING_DAYS if hold_days is None else hold_days
     screen_date = date.fromisoformat(week_iso)
     entry_cutoff = week_iso
-    exit_cutoff = (screen_date + timedelta(days=12)).isoformat()
+    exit_cutoff = (screen_date + timedelta(days=exit_window_days)).isoformat()
     ranks_by_factor, scorable = _week_factor_ranks(week_iso, csv_path, daily_history)
     if not scorable:
         return []
+    min_len = (hold_days + 1) if require_full_hold else 2
     out = []
     for ticker, _row in scorable:
         path = _window_series(closes.get(ticker), entry_cutoff, exit_cutoff)
         if not path:
             continue
-        trimmed = path[: HOLDING_TRADING_DAYS + 1]
-        if len(trimmed) < 2 or not trimmed[0][1]:
+        trimmed = path[: hold_days + 1]
+        if len(trimmed) < min_len or not trimmed[0][1]:
             continue
         forward_return = trimmed[-1][1] / trimmed[0][1] - 1.0
         model = _scoring_model(_row)
@@ -1563,66 +1645,414 @@ def _spearman(xs, ys):
     return sxy / (sxx * syy) ** 0.5
 
 
-FACTOR_IC_MIN_OBS = 50  # below this, one factor's IC is too noisy on this sample to show
+def _weighted_spearman(xs, ys, weights):
+    """Like _spearman (Pearson on each side's own percentile ranks, ties
+    averaged), but a WEIGHTED Pearson correlation instead of a plain one
+    -- see factor_rank_ic's own docstring for why. None if the weighted
+    variance on either side is zero (same degenerate case _spearman
+    itself guards against)."""
+    def pct_ranks(values):
+        order = sorted(range(len(values)), key=lambda i: values[i])
+        ranks = [0.0] * len(values)
+        i = 0
+        while i < len(order):
+            j = i
+            while j + 1 < len(order) and values[order[j + 1]] == values[order[i]]:
+                j += 1
+            avg_rank = (i + j) / 2.0
+            for k in range(i, j + 1):
+                ranks[order[k]] = avg_rank
+            i = j + 1
+        return ranks
+
+    rx, ry = pct_ranks(xs), pct_ranks(ys)
+    total_w = sum(weights)
+    if total_w <= 0:
+        return None
+    mx = sum(w * x for w, x in zip(weights, rx)) / total_w
+    my = sum(w * y for w, y in zip(weights, ry)) / total_w
+    sxy = sum(w * (x - mx) * (y - my) for w, x, y in zip(weights, rx, ry))
+    sxx = sum(w * (x - mx) ** 2 for w, x in zip(weights, rx))
+    syy = sum(w * (y - my) ** 2 for w, y in zip(weights, ry))
+    if sxx == 0 or syy == 0:
+        return None
+    return sxy / (sxx * syy) ** 0.5
 
 
-SCORING_MODELS = ("Standard", "Financials", "Utilities", "RealEstate", "Growth")
+FACTOR_IC_MIN_OBS = 20  # below this, one factor's IC is too noisy on this sample to show -- lowered
+# from 50 (explicit instruction, 2026-11-22) so the Growth model's own weekly
+# IC can populate at all: its scored-ticker count (after the forward-PE gate
+# excludes most of the cohort -- see is_growth_cohort's own docstring) runs
+# 27-38/week, never clearing 50, so byModel.Growth read None/n=0 for every
+# factor regardless of the underlying signal. 20 still screens out a single-
+# digit-ticker week, just not this whole model.
 
 
-def _ic_entry(label, obs):
-    """{"label", "ic", "n"} for one pooled (rank, forward_return) list --
-    None in both if the group is too thin to not mean anything."""
-    n = len(obs)
-    if n < FACTOR_IC_MIN_OBS:
-        return {"label": label, "ic": None, "n": n}
-    rho = _spearman([o[0] for o in obs], [o[1] for o in obs])
-    return {"label": label, "ic": None if rho is None else round(-rho, 4), "n": n}
+SCORING_MODELS = ("Standard", "Financials", "Utilities", "Growth")
+
+
+FACTOR_IC_MIN_WEEKS = 3  # below this many weeks, a t-stat on the per-week IC values is meaningless
+
+
+def _ic_entry(label, weekly_ics):
+    """{"label", "ic", "t", "n"} for one factor's (or factor/model's) list
+    of PER-WEEK tail-weighted IC values -- mean and a one-sample t-test on
+    that list (n = weeks, not tickers), None in both if there are fewer
+    than FACTOR_IC_MIN_WEEKS weeks with enough observations that week to
+    even compute one."""
+    n = len(weekly_ics)
+    if n < FACTOR_IC_MIN_WEEKS:
+        return {"label": label, "ic": None, "t": None, "n": n}
+    mean = statistics.mean(weekly_ics)
+    sd = statistics.stdev(weekly_ics)
+    se = sd / math.sqrt(n) if sd else None
+    t = (mean / se) if se else None
+    return {"label": label, "ic": round(mean, 4), "t": round(t, 2) if t is not None else None, "n": n}
 
 
 def factor_rank_ic(history_dir, closes, daily_history):
-    """{factor_key: {"label", "ic", "n", "byModel": {model: {"ic", "n"}}}}
-    -- per-factor Spearman rank IC (see _spearman), pooled across EVERY
-    archived weekly snapshot and every scored ticker that week:
-    correlation between a ticker's rank on that factor (0 = best) and its
-    ACTUAL forward return over the backtest's own 5-trading-day hold (see
-    _week_factor_observations). Sign is flipped so POSITIVE means "ranked
-    better -> actually did better" (rank 0 = best but low rank should pair
-    with a HIGH forward return, i.e. a good factor's raw Spearman(rank,
+    """{factor_key: {"label", "ic", "t", "n", "byModel": {model: {"ic",
+    "t", "n"}}}} -- per-factor IC at the backtest's own 5-trading-day
+    hold, using a WEIGHTED Spearman rank correlation (_weighted_spearman)
+    computed WITHIN each archived week separately and then averaged
+    across weeks (plus a one-sample t-test on that per-week list), NOT a
+    plain Spearman pooled raw across weeks -- explicit instruction,
+    2026-11-16, REPLACING this function's own earlier method (plain,
+    unweighted, pooled-across-weeks) for two independent reasons found
+    live in this project's own investigation:
+
+    1. Pooling raw (rank, forward_return) pairs across weeks before
+       correlating can get contaminated by a week-level common factor (a
+       sector-wide swing some weeks weren't others), inflating or
+       deflating the pooled number in a way that has nothing to do with
+       real within-week ranking skill -- confirmed live: Technology's own
+       pooled IC read -0.054 (a seemingly real, backwards signal), but
+       computed correctly within each week first and only THEN averaged,
+       it was -0.022 with a t-stat of -0.67 -- statistically
+       indistinguishable from noise, not backwards at all. Computing
+       within each week first and averaging afterward is the same fix.
+    2. A PLAIN (equally-weighted) correlation treats a factor's weakest,
+       most indifferent reading (near its own median -- nowhere close to
+       a Strong Buy/Strong Sell call) exactly as heavily as its most
+       confident, highest-conviction one. Weighting each observation by
+       how extreme that factor's OWN rank is (weight = |rank - 0.5| * 2 --
+       0 at the median, 1 at either tail) tests "does the factor work
+       well specifically when it's making a strong call" instead -- confirmed
+       live: sim_sharpe_ratio's own overall IC went from a t-stat of 1.67
+       (plain, within-week-averaged) to 2.28 (tail-weighted) on the same
+       weeks, crossing the usual "probably not noise" bar for the first
+       time.
+
+    Sign is flipped so POSITIVE means "ranked better -> actually did
+    better" (rank 0 = best but low rank should pair with a HIGH forward
+    return, i.e. a good factor's raw weighted Spearman(rank,
     forward_return) is NEGATIVE; this returns -that, so the number reads
     the same direction as every other "IC" figure this project's comments
     already cite).
 
-    The top-level "ic"/"n" are pooled across ALL five scoring models
-    (what FACTOR_WEIGHTS calls Standard/Financials/Utilities/RealEstate/
-    Growth -- see score_rows), exactly as before. "byModel" breaks the
-    same pooled observations out per model instead (via _scoring_model,
-    the same sector/cohort predicates score_rows itself uses to pick a
-    ticker's weight column that week) -- the total can mix in a sector-
-    specific effect that doesn't hold (or holds even harder) in just one
-    model's own column, which the total alone can't show.
-
-    A factor/model combo with fewer than FACTOR_IC_MIN_OBS pooled
-    observations (e.g. insiders/guidance, which are nearly always a flat
-    "missing" rank in the archived snapshots, or any factor sliced down
-    to a thin sector like RealEstate) comes back with ic=None rather than
-    a number built on too little real variance to mean anything.
+    The top-level "ic"/"t"/"n" pool every scoring model together (what
+    FACTOR_WEIGHTS calls Standard/Financials/Utilities/RealEstate/Growth
+    -- see score_rows); "byModel" breaks the same per-week computation out
+    per model instead (via _scoring_model, the same sector/cohort
+    predicates score_rows itself uses to pick a ticker's weight column
+    that week) -- the total can mix in a sector-specific effect that
+    doesn't hold (or holds even harder) in just one model's own column,
+    which the total alone can't show. A week contributes to a factor/
+    model's own per-week IC only when it clears FACTOR_IC_MIN_OBS
+    observations that week; "n" here counts WEEKS with enough data, not
+    tickers (see _ic_entry's own FACTOR_IC_MIN_WEEKS floor for why too few
+    weeks means ic/t come back None instead of a number built on too
+    little to mean anything).
 
     `closes`/`daily_history` are build_backtest's own already-loaded (and
     inactive-ticker-merged) dicts, passed in rather than reloaded here --
     same "load each raw file exactly once" reasoning build_backtest's own
     docstring gives for threading them through _build_week."""
-    obs_by_factor = {}
-    obs_by_factor_model = {}
+    weekly_ic_by_factor = {}
+    weekly_ic_by_factor_model = {}
     for week_iso, path in _history_files(history_dir):
+        obs_by_factor = {}
+        obs_by_factor_model = {}
         for factor, rank, forward_return, model in _week_factor_observations(week_iso, path, closes, daily_history):
             obs_by_factor.setdefault(factor, []).append((rank, forward_return))
             obs_by_factor_model.setdefault(factor, {}).setdefault(model, []).append((rank, forward_return))
+
+        def weighted_ic_this_week(pairs):
+            if len(pairs) < FACTOR_IC_MIN_OBS:
+                return None
+            weights = [abs(rank - 0.5) * 2.0 for rank, _fr in pairs]
+            rho = _weighted_spearman([p[0] for p in pairs], [p[1] for p in pairs], weights)
+            return None if rho is None else -rho
+
+        for factor, pairs in obs_by_factor.items():
+            ic = weighted_ic_this_week(pairs)
+            if ic is not None:
+                weekly_ic_by_factor.setdefault(factor, []).append(ic)
+        for factor, by_model in obs_by_factor_model.items():
+            for model, pairs in by_model.items():
+                ic = weighted_ic_this_week(pairs)
+                if ic is not None:
+                    weekly_ic_by_factor_model.setdefault(factor, {}).setdefault(model, []).append(ic)
+
     result = {}
     for factor, (label, *_weights) in FACTOR_WEIGHTS.items():
-        entry = _ic_entry(label, obs_by_factor.get(factor, []))
-        by_model = obs_by_factor_model.get(factor, {})
+        entry = _ic_entry(label, weekly_ic_by_factor.get(factor, []))
+        by_model = weekly_ic_by_factor_model.get(factor, {})
         entry["byModel"] = {model: _ic_entry(label, by_model.get(model, [])) for model in SCORING_MODELS}
         result[factor] = entry
+    return result
+
+
+_MODEL_WEIGHTS = {
+    "Standard": STANDARD_WEIGHTS,
+    "Financials": FINANCIALS_WEIGHTS,
+    "Utilities": UTILITIES_WEIGHTS,
+    "Growth": GROWTH_WEIGHTS,
+}
+
+
+def _week_composite_observations(
+    week_iso, csv_path, closes, daily_history, hold_days=None, exit_window_days=12, require_full_hold=False
+):
+    """[(composite_score, forward_return, model), ...] for every scored
+    ticker in this one archived week -- same price path/forward-return
+    convention as _week_factor_observations (hold_days-trading-day hold;
+    require_full_hold=False, the default, tolerates a short/partial path
+    the way factor_rank_ic's own 1-week column does, True drops it the
+    way factor_rank_ic_monthly does), but pairs each ticker's ACTUAL
+    composite score -- score_rows' own weighted sum of that week's
+    factor ranks, using the weight column its own sector/cohort picks
+    that week (_scoring_model/_MODEL_WEIGHTS) -- against forward return,
+    instead of one factor's rank at a time. A ticker missing even one of
+    its own model's nonzero-weighted factor ranks that week is skipped
+    (same "never manufacture a signal from a gap" rule
+    _week_factor_ranks' own docstring already documents for individual
+    factors), not scored on a partial sum that would silently read
+    higher or lower than the real composite ever could. The composite is
+    itself on the same [0 best .. 1 worst] scale factor ranks are (a
+    weighted average of several such ranks whose weights sum to 1), so
+    composite_score_ic can tail-weight it the exact same way
+    weighted_ic_this_week does for one factor."""
+    hold_days = HOLDING_TRADING_DAYS if hold_days is None else hold_days
+    screen_date = date.fromisoformat(week_iso)
+    entry_cutoff = week_iso
+    exit_cutoff = (screen_date + timedelta(days=exit_window_days)).isoformat()
+    ranks_by_factor, scorable = _week_factor_ranks(week_iso, csv_path, daily_history)
+    if not scorable:
+        return []
+    min_len = (hold_days + 1) if require_full_hold else 2
+    out = []
+    for ticker, row in scorable:
+        path = _window_series(closes.get(ticker), entry_cutoff, exit_cutoff)
+        if not path:
+            continue
+        trimmed = path[: hold_days + 1]
+        if len(trimmed) < min_len or not trimmed[0][1]:
+            continue
+        forward_return = trimmed[-1][1] / trimmed[0][1] - 1.0
+        model = _scoring_model(row)
+        weights = _MODEL_WEIGHTS[model]
+        composite = 0.0
+        complete = True
+        for factor, weight in weights.items():
+            if weight == 0:
+                continue
+            rank = ranks_by_factor.get(factor, {}).get(ticker)
+            if rank is None:
+                complete = False
+                break
+            composite += rank * weight
+        if not complete:
+            continue
+        out.append((composite, forward_return, model))
+    return out
+
+
+def composite_score_ic(history_dir, closes, daily_history):
+    """{"ic", "t", "n", "byModel": {model: {"ic", "t", "n"}}} -- the IC of
+    the backtest's own COMBINED ranking (score_rows' weighted sum of a
+    week's factor ranks, same weight column a ticker's sector/cohort
+    picks that week) against actual forward return, as opposed to
+    factor_rank_ic's per-factor breakdown. Explicit instruction,
+    2026-11-28: "an IC of the backtest" -- summing each factor's own IC
+    (ScoringFormulaTable's "total IC" stat) ignores both the weights AND
+    the ranking's own internal diversification (two correlated factors'
+    errors don't cancel the way the composite's spread-across-30-factors
+    construction is supposed to), neither of which this function's
+    actual re-combination of that week's ranks has to assume away.
+
+    Same weighted-Spearman-per-week-then-average method as factor_rank_ic
+    (see that function's own docstring for why: computing within each
+    week first and averaging after avoids a week-level common factor
+    contaminating a pooled number, and weighting each week's observations
+    by how extreme the COMPOSITE's own rank is -- 0 at the median, 1 at
+    either tail -- tests "does the full ranking work best on its highest-
+    conviction calls," exactly how it's actually deployed: Strong Buy/
+    Strong Sell, not a coin-flip Hold). Sign-flipped the same way: a LOW
+    composite score is supposed to mean a BETTER pick, so a good
+    ranking's raw weighted Spearman(composite, forward_return) is
+    negative; this returns -that, so positive means "ranked better ->
+    actually did better," same direction as every other IC figure here."""
+    weekly_ic = []
+    weekly_ic_by_model = {}
+    for week_iso, path in _history_files(history_dir):
+        obs = _week_composite_observations(week_iso, path, closes, daily_history)
+        by_model = {}
+        for composite, forward_return, model in obs:
+            by_model.setdefault(model, []).append((composite, forward_return))
+
+        def weighted_ic_this_week(pairs):
+            if len(pairs) < FACTOR_IC_MIN_OBS:
+                return None
+            weights = [abs(c - 0.5) * 2.0 for c, _fr in pairs]
+            rho = _weighted_spearman([p[0] for p in pairs], [p[1] for p in pairs], weights)
+            return None if rho is None else -rho
+
+        ic = weighted_ic_this_week([(c, fr) for c, fr, _m in obs])
+        if ic is not None:
+            weekly_ic.append(ic)
+        for model, pairs in by_model.items():
+            model_ic = weighted_ic_this_week(pairs)
+            if model_ic is not None:
+                weekly_ic_by_model.setdefault(model, []).append(model_ic)
+
+    entry = _ic_entry("Composite score", weekly_ic)
+    entry["byModel"] = {model: _ic_entry("Composite score", weekly_ic_by_model.get(model, [])) for model in SCORING_MODELS}
+    return entry
+
+
+MONTHLY_HOLD_TRADING_DAYS = 21  # ~1 trading month
+MONTHLY_EXIT_WINDOW_DAYS = 40  # calendar days wide enough to contain 21 trading days + weekends/holidays
+FACTOR_IC_MONTHLY_MIN_WEEKS = 3  # below this many weeks, a t-stat is meaningless
+
+
+def factor_rank_ic_monthly(history_dir, closes, daily_history):
+    """{factor_key: {"label", "ic", "t", "n"}} -- per-factor IC at a
+    ~1-month (MONTHLY_HOLD_TRADING_DAYS) forward hold instead of the
+    backtest's own 5-trading-day one. Same within-week-averaged + t-test
+    method as factor_rank_ic now uses for its own 1-week column (both
+    were moved off the OLD pooled-across-weeks approach together, see
+    factor_rank_ic's own docstring for why) -- the two differ ONLY in
+    hold length and weighting: this one stays PLAIN (unweighted, every
+    observation counted equally) and uses a ~1-month hold; factor_rank_ic
+    uses the tail-weighted scheme (weight = |rank-0.5|*2) at the
+    backtest's own 1-week hold. Not directly comparable to factor_rank_ic
+    for either reason, which is why this stays its own column rather than
+    folding into it.
+
+    "t" is a one-sample t-test on the per-week IC values (mean / standard
+    error) -- roughly |t| >= 2 is the usual bar for "probably not noise"
+    at this sample size. None (not a literal 0) when there's fewer than
+    FACTOR_IC_MONTHLY_MIN_WEEKS weeks with enough observations that week
+    to compute an IC at all, same "don't show a number built on too
+    little to mean anything" philosophy as factor_rank_ic's own
+    FACTOR_IC_MIN_OBS.
+
+    Most of the most recent weeks won't have a full month of subsequent
+    trading data yet as of whenever this runs (require_full_hold=True on
+    the underlying _window_series call drops any week that hasn't fully
+    played out rather than counting a truncated partial-month return) --
+    "n" is how many weeks actually had enough data, which naturally
+    shrinks over time as this runs closer to the present, and grows again
+    as more weeks accumulate in the archive."""
+    weekly_ic_by_factor = {}
+    for week_iso, path in _history_files(history_dir):
+        screen_date = date.fromisoformat(week_iso)
+        entry_cutoff = week_iso
+        exit_cutoff = (screen_date + timedelta(days=MONTHLY_EXIT_WINDOW_DAYS)).isoformat()
+        ranks_by_factor, scorable = _week_factor_ranks(week_iso, path, daily_history)
+        if not scorable:
+            continue
+        forward_return_by_ticker = {}
+        for ticker, _row in scorable:
+            series = _window_series(closes.get(ticker), entry_cutoff, exit_cutoff)
+            if not series:
+                continue
+            trimmed = series[: MONTHLY_HOLD_TRADING_DAYS + 1]
+            if len(trimmed) < MONTHLY_HOLD_TRADING_DAYS + 1 or not trimmed[0][1]:
+                continue
+            forward_return_by_ticker[ticker] = trimmed[-1][1] / trimmed[0][1] - 1.0
+        if len(forward_return_by_ticker) < FACTOR_IC_MIN_OBS:
+            continue
+        for factor, ranks in ranks_by_factor.items():
+            pairs = [(ranks[t], fr) for t, fr in forward_return_by_ticker.items() if t in ranks]
+            if len(pairs) < FACTOR_IC_MIN_OBS:
+                continue
+            rho = _spearman([p[0] for p in pairs], [p[1] for p in pairs])
+            if rho is not None:
+                weekly_ic_by_factor.setdefault(factor, []).append(-rho)
+    result = {}
+    for factor, (label, *_weights) in FACTOR_WEIGHTS.items():
+        weekly_ics = weekly_ic_by_factor.get(factor, [])
+        n = len(weekly_ics)
+        if n < FACTOR_IC_MONTHLY_MIN_WEEKS:
+            result[factor] = {"label": label, "ic": None, "t": None, "n": n}
+            continue
+        mean = statistics.mean(weekly_ics)
+        sd = statistics.stdev(weekly_ics)
+        se = sd / math.sqrt(n) if sd else None
+        t = (mean / se) if se else None
+        result[factor] = {
+            "label": label,
+            "ic": round(mean, 4),
+            "t": round(t, 2) if t is not None else None,
+            "n": n,
+        }
+    return result
+
+
+def composite_score_ic_monthly(history_dir, closes, daily_history):
+    """{"ic", "t", "n", "byModel": {model: {"ic", "t", "n"}}} -- the same
+    composite-score IC as composite_score_ic, but at a ~1-month forward
+    hold instead of 1 week, via factor_rank_ic_monthly's own within-week-
+    averaged + t-test method (plain, unweighted Spearman, require_full_hold
+    -- see that function's own docstring for why this differs from the
+    1-week column in BOTH hold length and weighting, not just the former).
+    Explicit instruction, 2026-11-28 ("like we do for single factors"):
+    composite_score_ic on its own only mirrored factor_rank_ic's 1-week
+    column; this is factor_rank_ic_monthly's counterpart for the combined
+    ranking, same "n shrinks for the most recent weeks, grows as more
+    weeks accumulate" caveat."""
+    weekly_ic = []
+    weekly_ic_by_model = {}
+    for week_iso, path in _history_files(history_dir):
+        obs = _week_composite_observations(
+            week_iso,
+            path,
+            closes,
+            daily_history,
+            hold_days=MONTHLY_HOLD_TRADING_DAYS,
+            exit_window_days=MONTHLY_EXIT_WINDOW_DAYS,
+            require_full_hold=True,
+        )
+        if len(obs) < FACTOR_IC_MIN_OBS:
+            continue
+        by_model = {}
+        for composite, forward_return, model in obs:
+            by_model.setdefault(model, []).append((composite, forward_return))
+
+        rho = _spearman([c for c, _fr, _m in obs], [fr for _c, fr, _m in obs])
+        if rho is not None:
+            weekly_ic.append(-rho)
+        for model, pairs in by_model.items():
+            if len(pairs) < FACTOR_IC_MIN_OBS:
+                continue
+            model_rho = _spearman([p[0] for p in pairs], [p[1] for p in pairs])
+            if model_rho is not None:
+                weekly_ic_by_model.setdefault(model, []).append(-model_rho)
+
+    def entry_from(weekly_ics):
+        n = len(weekly_ics)
+        if n < FACTOR_IC_MONTHLY_MIN_WEEKS:
+            return {"label": "Composite score", "ic": None, "t": None, "n": n}
+        mean = statistics.mean(weekly_ics)
+        sd = statistics.stdev(weekly_ics)
+        se = sd / math.sqrt(n) if sd else None
+        t = (mean / se) if se else None
+        return {"label": "Composite score", "ic": round(mean, 4), "t": round(t, 2) if t is not None else None, "n": n}
+
+    result = entry_from(weekly_ic)
+    result["byModel"] = {model: entry_from(weekly_ic_by_model.get(model, [])) for model in SCORING_MODELS}
     return result
 
 
@@ -1712,12 +2142,29 @@ def build_backtest(history_dir, daily_file, hourly_file=None):
         "generatedAt": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "weeks": weeks,
         # Per-factor Spearman rank IC vs. actual forward return, pooled
-        # across every archived week (see factor_rank_ic's own docstring)
-        # -- surfaced on the Scoring tab next to each factor's weight.
+        # across every archived week, tail-weighted (see factor_rank_ic's
+        # own docstring) -- surfaced on the Scoring tab next to each
+        # factor's weight.
         "factorIC": factor_rank_ic(history_dir, closes, daily_history),
+        # Per-factor IC at a ~1-month forward hold instead of 1 week, via
+        # the within-week-averaged + t-test method (see
+        # factor_rank_ic_monthly's own docstring for why this one uses a
+        # different method than factorIC above, not just a different
+        # hold length) -- surfaced on the Scoring tab next to factorIC.
+        "factorICMonthly": factor_rank_ic_monthly(history_dir, closes, daily_history),
         # Factor-vs-factor Spearman correlation matrix (see
         # factor_rank_correlation's own docstring) -- surfaced on the
         # Scoring tab next to factorIC, same "pooled across every
         # archived week" convention.
         "factorCorrelation": factor_rank_correlation(history_dir, daily_history),
+        # IC of the backtest's own COMBINED ranking (score_rows' weighted sum
+        # of factor ranks) against actual forward return, as opposed to any
+        # one factor in isolation -- see composite_score_ic's own docstring.
+        # Explicit instruction, 2026-11-28.
+        "compositeIC": composite_score_ic(history_dir, closes, daily_history),
+        # Same composite-score IC, at a ~1-month forward hold instead of 1
+        # week -- see composite_score_ic_monthly's own docstring. Surfaced
+        # next to compositeIC the same way factorICMonthly sits next to
+        # factorIC.
+        "compositeICMonthly": composite_score_ic_monthly(history_dir, closes, daily_history),
     }

@@ -117,7 +117,7 @@ import datetime
 
 import numpy as np
 
-from modules.sector_groups import get_sector_group
+from modules.sector_groups import sector_weights
 
 # ── constants ────────────────────────────────────────────────────────────────
 MARKET_VOL = 0.20
@@ -666,8 +666,12 @@ def _net_by_group(longs, shorts):
         for c in leg:
             name = c.get("sector") or ""
             ind[name] = ind.get(name, 0.0) + w
-            grp = get_sector_group(name)
-            sec[grp] = sec.get(grp, 0.0) + w
+            # A curated multi-industry split (sector_weights) contributes
+            # fractionally to each group it straddles instead of being
+            # assigned wholly to one -- see backtest.py's own matching
+            # comment on _entry_rule_overlay's sector_net.
+            for grp, grp_w in sector_weights(c).items():
+                sec[grp] = sec.get(grp, 0.0) + w * grp_w
     return ind, sec
 
 
@@ -823,6 +827,7 @@ def build_target_portfolio(rec_file, sim_file, exclude_groups=None):
             "ticker": ticker,
             "name": sim.get("name") or rec.get("name"),
             "sector": sim.get("sector") or rec.get("sector"),
+            "sectors": sim.get("sectors") or rec.get("sectors"),
             "price": sim.get("currentPrice") or rec.get("price"),
             "side": side,
             "rating": rec.get("rating"),
@@ -860,7 +865,7 @@ def build_target_portfolio(rec_file, sim_file, exclude_groups=None):
             c = _make_candidate(ticker, side)
             if not c:
                 continue
-            if exclude_groups and get_sector_group(c.get("sector")) in exclude_groups:
+            if exclude_groups and set(sector_weights(c)) & exclude_groups:
                 continue
             if _earnings_blocks_entry(c.get("earningsTs")):
                 continue

@@ -19,9 +19,11 @@ export function useTargetPortfolioTickers(): Set<string> {
 }
 
 // Row colouring shared by the Screener and Simulations tables: a position in
-// the account gets the same background the Target page uses for held rows
-// (tr.row-held); a target-portfolio pick you don't hold gets the dark green
-// the recommendation cards use (tr.row-target).
+// the account gets a lighter tan background (tr.row-held-light -- explicit
+// instruction, lighter than the Target page's own decisive dark brown for
+// held rows, tr.row-held, which these two tables used to share too); a
+// target-portfolio pick you don't hold gets the dark green the
+// recommendation cards use (tr.row-target).
 export function portfolioRowClass(held: boolean, inTarget: boolean): string {
-  return held ? 'row-held' : inTarget ? 'row-target' : ''
+  return held ? 'row-held-light' : inTarget ? 'row-target' : ''
 }

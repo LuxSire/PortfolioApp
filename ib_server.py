@@ -1594,6 +1594,15 @@ TAKE_PROFIT_WINDOW = ((10, 0), (16, 0))   # America/New_York local time, weekday
 TAKE_PROFIT_CHECK_SECONDS = 600           # every 10 minutes
 TAKE_PROFIT_MAX_STEP_SD = 0.5             # max move over the stability lookback
 TAKE_PROFIT_STABILITY_SECONDS = 3600      # stability lookback: 1 hour (was 10 minutes), same as the backtest
+# Explicit instruction, 2026-11-27: the live take-profit EXIT order (_tp_check
+# only -- not _tp_closing_trades, which anchors to a fresh quote rather than
+# prevClose*sd) should rest a bit further out than the bare TAKE_PROFIT_LIMIT_SD
+# (1.6sd) level, so it isn't sitting exactly at the last-observed trigger level.
+# Added on top of TAKE_PROFIT_LIMIT_SD before the bid/offer floor/ceiling check,
+# so it only ever pushes the limit FURTHER from the market (the floor/ceiling
+# logic still protects the other direction, pulling the limit back to the
+# current bid/offer only when THAT is already more favorable).
+TAKE_PROFIT_LIMIT_EXTRA_SD = 0.2
 TAKE_PROFIT_STATE_FILE = os.path.join(IB_DIR, "take_profit_orders.json")
 TAKE_PROFIT_LOG_FILE = os.path.join(IB_DIR, "take_profit_orders.log")
 _TP_TZ = ZoneInfo("America/New_York")
@@ -1864,24 +1873,31 @@ def _tp_portfolio_beta(held, ticks, screen_betas, net_liq):
 # ---- Sharpe-improvement gate for new entries (explicit instruction, 2026-
 # 10-23) -- "the same check that we run on the recommendation card": same
 # Expected Return/Volatility/Sharpe formula as RecommendationsView.tsx's own
-# position-sizer card (sizerStats/sizerVolDollar): Sigma(forecastReturn x
+# position-sizer card (sizerStats/sizerVolDollar): Sigma(simReturn x
 # signed $ value) / NetLiquidation for the return; a $-P&L day-to-day replay
 # of the book's OWN daily closes (not a covariance matrix) for the vol,
 # annualized x sqrt(252); Sharpe = return / vol, RF=0. Computed here against
 # the account's real current positions, not whatever the UI happens to have
-# open. forecastReturn per ticker comes from data/output/simulations.json's
-# own field (same source RecommendationsView.tsx's tickerForecast state
-# reads) -- a DIFFERENT, confidence-shrunk number from sorted_screen.csv's
-# simReturn (the Monte-Carlo mean) already used by the sim-return gate above.
+# open. simReturn per ticker comes from data/output/simulations.json's own
+# field -- the Monte-Carlo mean, same number the sim-return entry gate above
+# already uses, and (as of 2026-11-24) the same one RecommendationsView.tsx's
+# own sizer reads via tickerSimReturn. UPDATE (2026-11-24, explicit
+# instruction): this used to read forecastReturn instead -- a DIFFERENT,
+# confidence-shrunk/discount-adjusted number (forecastPrice/currentPrice-1)
+# that can diverge sharply from simReturn (e.g. GSAT: forecastReturn -53% vs
+# simReturn -97%, see modules/simulations.py's own comment on that pair) --
+# switched so this gate and the UI's own "Sim Perf" line agree on which
+# expected-return figure is driving the Sharpe math.
 SIMULATIONS_FILE = os.path.join(OUTPUT_DIR, "simulations.json")
 TRADING_DAYS_PER_YEAR = 252
 _tp_forecast = {"mtime": None, "data": {}}
 
 
 def _tp_forecast_returns():
-    """{ticker: forecastReturn} from simulations.json, reloaded when the file
-    changes. A ticker with an error or no forecast is simply absent -- same
-    "no data, no line" convention as every other optional factor here."""
+    """{ticker: simReturn} from simulations.json (the Monte-Carlo mean, NOT
+    forecastReturn -- see the module comment above), reloaded when the file
+    changes. A ticker with an error or no sim result is simply absent --
+    same "no data, no line" convention as every other optional factor here."""
     try:
         mtime = os.path.getmtime(SIMULATIONS_FILE)
     except OSError:
@@ -1893,7 +1909,7 @@ def _tp_forecast_returns():
                 for row in json.load(f):
                     if row.get("error") or "ticker" not in row:
                         continue
-                    fr = row.get("forecastReturn")
+                    fr = row.get("simReturn")
                     if fr is not None:
                         data[row["ticker"]] = fr
         except (OSError, json.JSONDecodeError):
@@ -2130,7 +2146,11 @@ async def _tp_entry_scan(now, today, bases, held, cash=frozenset(), busy=frozens
         raw_limit = prev_close * (1 - side * TAKE_PROFIT_LIMIT_SD * sd)
         limit_basis = f"{TAKE_PROFIT_LIMIT_SD}sd"
         if side * (last - raw_limit) <= 0:
-            quote = _safe_float(tick.get("bid" if is_long else "ask"))
+            # Fresh on-demand quote, not the possibly-stale streamed tick --
+            # explicit instruction, 2026-11-24 (see get_quote_async's own
+            # docstring).
+            quote_data = await app.get_quote_async(ticker)
+            quote = _safe_float((quote_data or {}).get("bid" if is_long else "ask"))
             raw_limit = quote if quote and quote > 0 else last
             limit_basis = "bid" if is_long else "ask"
         limit = round(raw_limit, 2) if raw_limit >= 1 else round(raw_limit, 4)
@@ -2335,7 +2355,10 @@ async def _tp_closing_trades(now, today, bases, held, ticks, busy, done_today, c
         if ticker in busy:
             _tp_note_busy(ticker, today, "closing trade")
             continue
-        quote = _safe_float(tick.get("ask" if side > 0 else "bid"))
+        # Fresh on-demand quote, not the possibly-stale streamed tick --
+        # explicit instruction, 2026-11-24 (see get_quote_async's own docstring).
+        quote_data = await app.get_quote_async(ticker)
+        quote = _safe_float((quote_data or {}).get("ask" if side > 0 else "bid"))
         if not quote or quote <= 0:
             continue  # no live offer / bid to anchor on
         raw_limit = quote * (1 + side * CLOSING_TRADE_OFFSET_SD * sd)
@@ -2415,15 +2438,20 @@ async def _tp_check(cash):
             _tp_note_busy(ticker, today, "take-profit order")
             continue
         qty = abs(int(round(shares)))
-        raw_limit = prev_close * (1 + side * TAKE_PROFIT_LIMIT_SD * sd)
-        
-        limit_basis = f"{TAKE_PROFIT_LIMIT_SD}sd"
-        if side * (last - raw_limit) > 0:
-            # Already beyond the 1.6 sd level: don't undercut the market --
-            # rest the closing order on the current offer (long) / bid (short).
-            quote = _safe_float(tick.get("ask" if side > 0 else "bid"))
-            raw_limit = quote if quote and quote > 0 else last
-            limit_basis = "offer" if side > 0 else "bid"
+        raw_limit = prev_close * (1 + side * (TAKE_PROFIT_LIMIT_SD + TAKE_PROFIT_LIMIT_EXTRA_SD) * sd)
+        limit_basis = f"{TAKE_PROFIT_LIMIT_SD + TAKE_PROFIT_LIMIT_EXTRA_SD}sd"
+        # Fresh on-demand quote, not the possibly-stale streamed tick --
+        # explicit instruction, 2026-11-24 (see get_quote_async's own
+        # docstring). Never rest the closing order worse than what's
+        # already on the book: at least the current bid for a sell, at
+        # most the current offer for a buy -- take the max(raw_limit,
+        # bid) for a sell, min(raw_limit, offer) for a buy (explicit
+        # instruction, 2026-11-24).
+        quote_data = await app.get_quote_async(ticker)
+        quote = _safe_float((quote_data or {}).get("bid" if side > 0 else "ask"))
+        if quote and quote > 0 and side * (quote - raw_limit) > 0:
+            raw_limit = quote
+            limit_basis = "bid" if side > 0 else "offer"
         limit = round(raw_limit, 2) if raw_limit >= 1 else round(raw_limit, 4)
         trade = None
         if not AUTO_TAKE_PROFIT_DRY_RUN:
@@ -5440,6 +5468,20 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     @staticmethod
+    def _read_backtest_factor_ic_monthly():
+        """BACKTEST_FILE's own "factorICMonthly" (modules.backtest.
+        factor_rank_ic_monthly) -- the same factors at a ~1-month forward
+        hold instead of 1 week, via the within-week-averaged + t-test
+        method (see that function's own docstring for why it's not
+        comparable to _read_backtest_factor_ic's own pooled 1-week
+        numbers). Same best-effort {} convention as _read_backtest_factor_ic."""
+        try:
+            with open(BACKTEST_FILE) as f:
+                return json.load(f).get("factorICMonthly") or {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    @staticmethod
     def _read_backtest_factor_correlation():
         """BACKTEST_FILE's own "factorCorrelation" (modules.backtest.
         factor_rank_correlation), or None if missing -- same best-effort
@@ -5450,11 +5492,33 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, json.JSONDecodeError):
             return None
 
+    @staticmethod
+    def _read_backtest_composite_ic():
+        """BACKTEST_FILE's own "compositeIC" (modules.backtest.
+        composite_score_ic) -- the IC of the backtest's own COMBINED
+        ranking, not any one factor. {} (best-effort) if missing, same
+        convention as _read_backtest_factor_ic."""
+        try:
+            with open(BACKTEST_FILE) as f:
+                return json.load(f).get("compositeIC") or {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    @staticmethod
+    def _read_backtest_composite_ic_monthly():
+        """BACKTEST_FILE's own "compositeICMonthly" (modules.backtest.
+        composite_score_ic_monthly) -- same best-effort convention."""
+        try:
+            with open(BACKTEST_FILE) as f:
+                return json.load(f).get("compositeICMonthly") or {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
     def _handle_scoring_formula(self):
         """GET /api/scoring-formula -> {"factors": [{"key", "label",
         "standardWeight", "financialsWeight", "utilitiesWeight",
-        "realEstateWeight", "growthWeight", "ic", "icObservations",
-        "icByModel": {"Standard"/"Financials"/"Utilities"/"RealEstate"/
+        "growthWeight", "ic", "icObservations",
+        "icByModel": {"Standard"/"Financials"/"Utilities"/
         "Growth": {"ic", "icObservations"}}}, ...]} -- one row per
         scoring.FACTOR_WEIGHTS entry, in that dict's insertion order (the
         Scoring tab renders it as-is, no client-side sort). Weight columns
@@ -5478,6 +5542,17 @@ class Handler(BaseHTTPRequestHandler):
         observations yet, e.g. a factor/model combo added after every
         snapshot on disk was already archived, or too thin a sector.
 
+        Also carries "icMonthly": {"ic", "t", "icObservations"} per factor
+        -- the SAME factors at a ~1-month forward hold instead of 1 week,
+        via modules.backtest.factor_rank_ic_monthly's within-week-
+        averaged + t-test method (not pooled across weeks like "ic"
+        above -- the two aren't directly comparable, see that function's
+        own docstring). "t" is a one-sample t-test on the per-week IC
+        values; roughly |t| >= 2 is the usual bar for "probably not
+        noise." icObservations here is weeks with enough data, not
+        tickers -- it shrinks for the most recent weeks (no full month
+        of subsequent trading yet) and grows as more weeks accumulate.
+
         Also carries "correlation": {"factors", "labels", "matrix"} --
         BACKTEST_FILE's own "factorCorrelation" (modules.backtest.
         factor_rank_correlation), the pairwise Spearman correlation
@@ -5485,6 +5560,7 @@ class Handler(BaseHTTPRequestHandler):
         factor vs. factor). None if the backtest hasn't been run since
         this was added."""
         factor_ic = self._read_backtest_factor_ic()
+        factor_ic_monthly = self._read_backtest_factor_ic_monthly()
         factors = [
             {
                 "key": key,
@@ -5492,9 +5568,9 @@ class Handler(BaseHTTPRequestHandler):
                 "standardWeight": standard,
                 "financialsWeight": financials,
                 "utilitiesWeight": utilities,
-                "realEstateWeight": real_estate,
                 "growthWeight": growth,
                 "ic": (factor_ic.get(key) or {}).get("ic"),
+                "icT": (factor_ic.get(key) or {}).get("t"),
                 "icObservations": (factor_ic.get(key) or {}).get("n"),
                 "icByModel": {
                     model: {
@@ -5503,8 +5579,13 @@ class Handler(BaseHTTPRequestHandler):
                     }
                     for model, model_entry in ((factor_ic.get(key) or {}).get("byModel") or {}).items()
                 },
+                "icMonthly": {
+                    "ic": (factor_ic_monthly.get(key) or {}).get("ic"),
+                    "t": (factor_ic_monthly.get(key) or {}).get("t"),
+                    "icObservations": (factor_ic_monthly.get(key) or {}).get("n"),
+                },
             }
-            for key, (label, standard, financials, utilities, real_estate, growth) in FACTOR_WEIGHTS.items()
+            for key, (label, standard, financials, utilities, growth) in FACTOR_WEIGHTS.items()
         ]
         correlation = self._read_backtest_factor_correlation()
         if correlation:
@@ -5513,7 +5594,23 @@ class Handler(BaseHTTPRequestHandler):
                 "labels": [FACTOR_WEIGHTS[k][0] if k in FACTOR_WEIGHTS else k for k in correlation["factors"]],
                 "matrix": correlation["matrix"],
             }
-        self._send_json({"factors": factors, "correlation": correlation})
+        composite_ic = self._read_backtest_composite_ic()
+        composite_ic_monthly = self._read_backtest_composite_ic_monthly()
+        composite = {
+            "ic": composite_ic.get("ic"),
+            "icT": composite_ic.get("t"),
+            "icObservations": composite_ic.get("n"),
+            "icByModel": {
+                model: {"ic": entry.get("ic"), "icObservations": entry.get("n")}
+                for model, entry in (composite_ic.get("byModel") or {}).items()
+            },
+            "icMonthly": {
+                "ic": composite_ic_monthly.get("ic"),
+                "t": composite_ic_monthly.get("t"),
+                "icObservations": composite_ic_monthly.get("n"),
+            },
+        }
+        self._send_json({"factors": factors, "correlation": correlation, "composite": composite})
 
     @staticmethod
     def _read_score_history(ticker):

@@ -598,8 +598,14 @@ def _has_distorted_operating_margin(sector):
 MIN_PEERS = 5
 # Below this many same-industry peers, widen to the whole broad sector
 # instead (explicit instruction) -- see _peer_median. Lowered from 20 to
-# 10, per explicit instruction.
-MIN_INDUSTRY_PEERS = 10
+# 10, per explicit instruction. Then 10->8 (explicit instruction,
+# 2026-11-16): Basic Materials fell back to the broad sector pool for
+# 57.1% of its own tickers (vs. 9.8%-19.8% for Technology/Healthcare/
+# Financials) under the 10-peer gate -- more than half its universe was
+# getting priced against a mismatched mega-group (steel next to gold
+# mining next to fertilizer) instead of real same-industry peers, purely
+# from thin granular-industry coverage, not genuine peer dispersion.
+MIN_INDUSTRY_PEERS = 8
 # Floor only -- the matching ceiling (modules.derive.EPS_VOLATILITY_CAP)
 # is applied at the source, in derive.eps_volatility itself, so every
 # consumer here already sees a bounded [FALLBACK_EPS_REL_STDEV,
@@ -1324,6 +1330,34 @@ def _pe_for_target_conversion(own_pe, industry_pe, scale=TARGET_PE_BLEND_LOG_SCA
     return weight * own_pe + (1.0 - weight) * industry_pe
 
 
+def _smooth_reversion_exponent(raw, center=0.5, lower=REVERSION_EXPONENT_MIN, upper=REVERSION_EXPONENT_MAX):
+    """p_draws (the simulated path's per-path reversion-SPEED exponent),
+    smoothly squashed toward [lower, upper] via tanh instead of a hard
+    np.clip -- explicit instruction. A hard clip collapses every raw value
+    beyond the boundary to the SAME exact number (e.g. z=-1.0 and z=-2.0
+    both landing on exactly 0.2), which for a high-peer_pe_cv industry
+    (Software - Infrastructure's own median, 2.80, scales the raw value by
+    1.4 -- more than the entire [0.2, 1.5] range) means a MAJORITY of the
+    20,000 simulated paths get the identical reversion assumption instead
+    of a real spread: confirmed live, AKAM (peer_pe_cv=2.80) collapses
+    41.5% of paths to exactly 0.2 and 23.8% to exactly 1.5 under the old
+    hard clip. tanh asymptotically approaches but never reaches either
+    bound, so every distinct raw value maps to a distinct (if very close
+    together, near the boundary) output -- no two different paths' inputs
+    are indistinguishable from each other after this. Asymmetric around
+    `center` (0.5, the deterministic/z=0 case's own unshocked value, which
+    is NOT the midpoint of [0.2, 1.5] -- the real range has only 0.3 of
+    room below center but 1.0 above it): each side gets its own room-sized
+    tanh so z=0 lands exactly on `center` with a continuous, smooth (no
+    kink) derivative on both sides, confirmed by construction (both
+    branches have the same slope, `scale`, at raw=center). Works on a
+    scalar or a numpy array (np.where/np.tanh), since the simulated-path
+    call site passes the whole per-path array at once."""
+    room_up, room_down = upper - center, center - lower
+    room = np.where(raw >= center, room_up, room_down)
+    return center + room * np.tanh((raw - center) / room)
+
+
 def _price_stats(prices, current_price):
     """mean/median/stdev/percentiles + P(price > current_price) for one
     already-simulated numpy array of prices."""
@@ -1339,11 +1373,30 @@ def _price_stats(prices, current_price):
 
 def _combine_growth(eps_trend, margin_adjusted_revenue_growth, euler_rev_growth=None, euler_rev_growth0y=None):
     """avg(eps_trend, margin_adjusted_revenue_growth, euler_rev_growth,
-    euler_rev_growth0y), whichever are present, clamped to [GROWTH_FLOOR,
-    GROWTH_CAP]; 0.0 (flat) when all are missing -- shared by both the
-    ticker's own year-1 growth rate and the industry/sector-median rate
-    used for years 2+ (see simulate_ticker's own comment on why they
-    differ). euler_rev_growth/euler_rev_growth0y are THIS ticker's own
+    euler_rev_growth0y), whichever are present, EACH clamped to
+    [GROWTH_FLOOR, GROWTH_CAP] BEFORE averaging (explicit instruction,
+    2026-11-15 -- previously only the final average was clamped, which let
+    one wildly extreme leg mathematically drag an otherwise-sane average
+    past GROWTH_CAP on its own). euler_rev_growth0y in particular is a
+    REPORTED last-FY-actual -> this-FY comparison, not a smoothed
+    consensus estimate, so it's structurally exposed to one-off
+    discontinuities (spinoffs, divestitures, segment reclassifications, a
+    tiny prior-year base) that the other three legs rarely show -- 11
+    tickers in the universe hit ownGrowthRate>=0.95 at once, confirmed
+    live, EVERY one of them driven by an extreme eulerRevGrowth0y
+    (74%-1024%), several compounded by an equally extreme
+    marginAdjustedRevenueGrowth (PTGX: 3350%). Pre-clamping each leg still
+    respects GROWTH_CAP as each input's own ceiling, but stops a single
+    outlier from swamping two or three otherwise-reasonable legs into a
+    flat, maximally-saturated average that's indistinguishable from any
+    other saturated ticker's -- confirmed live: TNET's raw average hit the
+    hard 100% ceiling from a 314% eulerRevGrowth0y alone; pre-clamped, it
+    comes out to 35%, a number that actually differentiates it from
+    HASI's 25% or SNDK's 75% instead of all three reading identically.
+    0.0 (flat) when all are missing -- shared by both the ticker's own
+    year-1 growth rate and the industry/sector-median rate used for years
+    2+ (see simulate_ticker's own comment on why they differ).
+    euler_rev_growth/euler_rev_growth0y are THIS ticker's own
     eulerRevGrowth1y/eulerRevGrowth0y at the own-rate call site, and the
     peer-pooled MEDIANs of the same two (see METRIC_KEYS/_build_peer_pools)
     at the industry-median call site -- explicit instruction: closing the
@@ -1362,10 +1415,14 @@ def _combine_growth(eps_trend, margin_adjusted_revenue_growth, euler_rev_growth=
     instead of 1/2 -- explicit instruction, accepting that larger
     Eulerpool weight rather than diluting it back down to preserve the
     original 3-leg split."""
-    parts = [v for v in (eps_trend, margin_adjusted_revenue_growth, euler_rev_growth, euler_rev_growth0y) if v is not None]
+    parts = [
+        min(max(v, GROWTH_FLOOR), GROWTH_CAP)
+        for v in (eps_trend, margin_adjusted_revenue_growth, euler_rev_growth, euler_rev_growth0y)
+        if v is not None
+    ]
     if not parts:
         return 0.0
-    return min(max(sum(parts) / len(parts), GROWTH_FLOOR), GROWTH_CAP)
+    return sum(parts) / len(parts)
 
 
 def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
@@ -1568,9 +1625,27 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
         growth_margin = max(target_operating_margin, LOSS_MAKER_MARGIN_FLOOR)
     else:
         growth_margin = max(operating_margin, 0.0)
-    margin_adjusted_revenue_growth = revenue_growth * growth_margin if (
-        revenue_growth is not None and growth_margin is not None and not margin_distorted
-    ) else None
+    # Equity REITs (earningsBasis == "FFO", see derive.reconcile_reit_ffo):
+    # operatingMargins/grossMargins are NEVER touched by that reconciliation
+    # (only forwardEps/trailingEps/earningsGrowth/epsVolatility are), so
+    # growth_margin above is still the raw, depreciation-distorted GAAP
+    # ratio -- the same structural problem _MARGIN_DISTORTED_SECTORS
+    # already guards Banks/Insurance/REIT-Mortgage against, just not yet
+    # extended to equity REITs. Rather than exclude this leg outright
+    # (margin_distorted's own treatment), substitute the ticker's own
+    # already-FFO-correct earningsGrowth (reconcile_reit_ffo: FFO/share
+    # growth, latest FY vs. the one before) -- explicit instruction, "use
+    # FFO instead of [GAAP-margin-adjusted] earnings growth here." Clamped
+    # to [GROWTH_FLOOR, GROWTH_CAP] same as every other growth input in
+    # this file, since earningsGrowth itself isn't pre-bounded (same
+    # unclamped risk earnings_growth_for_convergence below guards against).
+    is_ffo_reit = row.get("earningsBasis") == "FFO"
+    if is_ffo_reit and earnings_growth is not None:
+        margin_adjusted_revenue_growth = max(GROWTH_FLOOR, min(GROWTH_CAP, earnings_growth))
+    else:
+        margin_adjusted_revenue_growth = revenue_growth * growth_margin if (
+            revenue_growth is not None and growth_margin is not None and not margin_distorted
+        ) else None
     # The old max(earningsGrowth, 0) cap on margin_adjusted_revenue_growth
     # is gone -- it worked in growth-RATE space off a possibly tiny/negative
     # prior-year EPS. The earnings-quality correction is now a per-year
@@ -1595,10 +1670,20 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     # ind_operating_margin is a peer MEDIAN of the same structurally
     # inflated ratio, not a company-specific quirk, so it's equally
     # distorted and needs the same treatment.
-    ind_growth_margin = max(ind_operating_margin, 0.0) if ind_operating_margin is not None else None
-    ind_margin_adjusted_revenue_growth = ind_revenue_growth * ind_growth_margin if (
-        ind_revenue_growth is not None and ind_operating_margin is not None and not margin_distorted
-    ) else None
+    # Same FFO substitution as margin_adjusted_revenue_growth above --
+    # ind_operating_margin is a peer MEDIAN of the same GAAP-distorted
+    # ratio (reconcile_reit_ffo never touches operatingMargins), so the
+    # REIT's own industry/sector growth target gets the peer-pooled
+    # earningsGrowth median instead (ind_earnings_growth -- already clean,
+    # since every REIT peer's earningsGrowth was itself FFO-reconciled
+    # before _build_peer_pools ever ran).
+    if is_ffo_reit and ind_earnings_growth is not None:
+        ind_margin_adjusted_revenue_growth = max(GROWTH_FLOOR, min(GROWTH_CAP, ind_earnings_growth))
+    else:
+        ind_growth_margin = max(ind_operating_margin, 0.0) if ind_operating_margin is not None else None
+        ind_margin_adjusted_revenue_growth = ind_revenue_growth * ind_growth_margin if (
+            ind_revenue_growth is not None and ind_operating_margin is not None and not margin_distorted
+        ) else None
     # Same earningsGrowth cap as the own-ticker term above, on the peer
     # median (ind_earnings_growth = _peer_median of earningsGrowth).
     if (
@@ -2535,9 +2620,26 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
     # Capped at LEVERAGE_VOL_CAP so one extreme outlier (e.g. CIFR, 22x
     # revenue in net debt) can't single-handedly dominate combined_vol the
     # way an unbounded term would.
+    #
+    # Excluded for margin_distorted sectors (Banks/Insurance/REIT-Mortgage
+    # -- explicit instruction, 2026-11-16): enterpriseValue/net-debt is as
+    # structurally meaningless for a depository institution as
+    # operatingMargins already is for the SAME sectors (margin_distorted,
+    # computed above) -- a bank's "debt" on the books is customer
+    # deposits, its core funding model, not financed operating leverage.
+    # Confirmed live: netDebtToRevenue swings wildly, essentially
+    # randomly, bank-to-bank for genuinely similar businesses (all "Banks
+    # - Regional": ABCB -0.09, BANF -5.67, BLX +17.4), purely from how
+    # yfinance's enterpriseValue happens to be computed for each one, not
+    # real differences in financial risk. This gap existed because
+    # leverage_vol was added later in the same session as
+    # _MARGIN_DISTORTED_SECTORS and was never cross-checked against it.
     industry_net_debt_to_revenue, _, _ = peer["netDebtToRevenue"]
     leverage_vol = 0.0
-    if net_debt_to_revenue is not None and industry_net_debt_to_revenue is not None:
+    if (
+        not margin_distorted
+        and net_debt_to_revenue is not None and industry_net_debt_to_revenue is not None
+    ):
         leverage_excess = max(0.0, net_debt_to_revenue - industry_net_debt_to_revenue)
         leverage_vol = min(LEVERAGE_VOL_K * leverage_excess, LEVERAGE_VOL_CAP)
     # Stale-estimate risk, a FOURTH independent uncertainty source RSS'd
@@ -2565,6 +2667,27 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
         price_vs_target_low = current_price / target_low_price
         stale_excess = max(0.0, STALE_PRICE_RATIO - price_vs_target_low)
         stale_vol = min(STALE_VOL_K * stale_excess, STALE_VOL_CAP)
+    # A peer-dispersion uncertainty term (scaling combined_vol by excess
+    # peer_pe_cv, the SAME trimmed peer trailing-P/E coefficient of
+    # variation the simulated-path's reversion-speed spread already uses)
+    # was tried here and REVERTED (explicit instruction, 2026-11-15):
+    # Technology's own granular industries carry some of the highest
+    # peer_pe_cv readings in the universe (Software - Infrastructure 2.80,
+    # Semiconductors 1.53, vs. a universe-wide median of 0.50), and
+    # Technology alone was dragging Standard's pooled backtest IC down
+    # (-0.054 vs. +0.02 to +0.11 everywhere else) -- but widening
+    # combined_vol only shrinks magnitude and widens percentiles, it
+    # doesn't touch the simReturn RANKING itself unless the risk-premium
+    # haircut (RISK_PREMIUM_COMBVOL_BASELINE=0.60) actually engages, which
+    # it mostly didn't for these names (DELL/AVGO/CRDO's own combined_vol
+    # stayed below 0.60 even after this term). Confirmed live via a full
+    # backfill + backtest rerun: Technology's own IC moved from -0.0541 to
+    # -0.0557 -- flat to slightly worse, not an improvement. The
+    # Technology IC problem looks like a genuine RANKING/bias issue (or a
+    # regime-specific one: a value/multiple-reversion approach may simply
+    # underperform for this sector during a strongly momentum-driven
+    # period), not a confidence/calibration one -- widening uncertainty
+    # was the wrong class of fix for it.
     combined_vol = math.sqrt(
         eps_vol ** 2
         + (analyst_dispersion ** 2 if analyst_dispersion is not None else 0.0)
@@ -2739,7 +2862,7 @@ def simulate_ticker(ticker, data, n=N_SIMULATIONS, rng=None, peer_pools=None):
             # per-path spread instead of collapsing to a single fixed
             # forwardEps.
             g_fwd_draws = np.clip(z * eps_growth_sigma, GROWTH_FLOOR, GROWTH_CAP)
-        p_draws = np.clip(0.5 + z * (peer_pe_cv * 0.5), REVERSION_EXPONENT_MIN, REVERSION_EXPONENT_MAX)
+        p_draws = _smooth_reversion_exponent(0.5 + z * (peer_pe_cv * 0.5))
 
         # Years 1-2: real-base LEVEL blend per path, mirroring the
         # deterministic eps_1/eps_2 above (see REAL_BASE_BLEND_WEIGHT's own

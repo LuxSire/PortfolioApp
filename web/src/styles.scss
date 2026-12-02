@@ -2551,6 +2551,27 @@ tr.row-held {
   .perf-neg { color: #e2685c; }
 }
 
+/* Lighter tan variant of tr.row-held's brown -- explicit instruction: the
+   Screener and Simulations tables (see targetPortfolio.portfolioRowClass,
+   the shared helper both pages use) should mark a held position with a
+   lighter shade, not the decisive near-black brown TargetView.tsx still
+   uses directly (own inline class, untouched by this rule) for "this row
+   IS the position," a different, stronger context than flagging one row
+   among many in a big screener/simulation table. Same light-surface/dark-
+   text shape as .recommendation-card-held-portfolio (darker good/bad
+   tones tuned for contrast on a pale background, not this app's dark-mode
+   values tr.row-held reuses), just a tan hue instead of grey to stay in
+   the same brown family. */
+tr.row-held-light {
+  background: #f1e3cd;
+  color: #3a2a18;
+  td { color: #3a2a18; }
+  .good  { color: #1f7a4c; }
+  .bad   { color: #b3392e; }
+  .perf-pos { color: #1f7a4c; }
+  .perf-neg { color: #b3392e; }
+}
+
 
 /* Table row variant of the target-portfolio green -- Screener and Simulations
    rows for a stock in target_portfolio.json that you do NOT hold (a held row
@@ -2870,6 +2891,15 @@ tr.row-target {
 .recommendation-action-review {
   background: color-mix(in srgb, var(--muted) 18%, var(--surface));
   color: var(--muted);
+}
+
+/* Stay group only: no reasons at all (not even a soft Review-worthy flag)
+   -- quieter than recommendation-action-review's own "worth a look" tint,
+   since there's nothing to look at. */
+.recommendation-action-stay {
+  background: transparent;
+  color: var(--muted);
+  opacity: 0.6;
 }
 
 /* Companion to recommendation-card-held above -- text, not just color, for

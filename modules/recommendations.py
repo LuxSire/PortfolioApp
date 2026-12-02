@@ -37,6 +37,26 @@ from datetime import datetime, timedelta
 
 from modules.scoring import load_short_interest_scores
 
+SYMBOLS_FILE = "symbols.json"
+
+
+def _load_ticker_sectors():
+    """{ticker: [{"industry", "weight"}, ...]} for every active symbol
+    with a curated multi-industry split (e.g. SPOT's Communication
+    Services / Technology blend) -- same data main.load_sectors reads,
+    duplicated here rather than imported since main.py already imports
+    this module (importing back would be circular)."""
+    try:
+        with open(SYMBOLS_FILE) as f:
+            symbols = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return {
+        s["symbol"].strip().upper(): s["sectors"]
+        for s in symbols
+        if s.get("active") == 1 and s.get("symbol") and s.get("sectors")
+    }
+
 RECENT_NEWS_DAYS = 7
 RECENT_INSIDER_DAYS = 90
 
@@ -184,6 +204,7 @@ def build_recommendations(
         except (TypeError, ValueError):
             return None
 
+    ticker_sectors = _load_ticker_sectors()
     candidates = []
     for row in rows:
         ticker = row["ticker"]
@@ -200,6 +221,7 @@ def build_recommendations(
                 "ticker": ticker,
                 "name": row.get("name"),
                 "sector": row.get("sector"),
+                "sectors": ticker_sectors.get(ticker),
                 "rating": rating,
                 "notes": notes,
                 "score": score,

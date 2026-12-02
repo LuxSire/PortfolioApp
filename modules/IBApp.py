@@ -532,6 +532,51 @@ class IBApp:
             logging.error(f"Error fetching open orders: {e}", exc_info=True)
             return []
 
+    async def get_quote_async(self, symbol, asset=None, timeout=5):
+        """One-off, on-demand IB market-data snapshot for `symbol` --
+        reqTickersAsync, NOT the continuous streaming subscription
+        on_pending_tickers/onPriceUpdate feeds into last_price_by_ticker.
+        Explicit instruction, 2026-11-24: a price-sensitive order (take-
+        profit exit, entry, closing trade) must check the bid/offer it's
+        about to rest on or cross against a FRESH quote requested from IB
+        right before placing the order, not whatever the last streamed
+        tick happened to carry -- that could be minutes old by the time
+        the order-placement code actually runs, especially right after a
+        slower step like reqAllOpenOrdersAsync/reqExecutionsAsync.
+
+        Returns {"bid", "ask", "last"} -- each floored by the next one in
+        that same priority on_pending_tickers already uses for "last"
+        (bid/ask missing -> last; last missing -> bid/ask/close) -- or
+        None if the contract can't be resolved or IB returns nothing in
+        time."""
+        contract = self.make_contract(symbol, asset)
+        if contract is None:
+            return None
+        try:
+            qualified = await self.ib.qualifyContractsAsync(contract)
+        except Exception as e:
+            logging.error(f"get_quote_async: could not qualify {symbol}: {e}")
+            return None
+        if not qualified:
+            return None
+        try:
+            tickers = await asyncio.wait_for(self.ib.reqTickersAsync(qualified[0]), timeout=timeout)
+        except Exception as e:
+            logging.error(f"get_quote_async: reqTickers failed for {symbol}: {e}")
+            return None
+        if not tickers:
+            return None
+        t = tickers[0]
+        last = t.last if t.last and not math.isnan(t.last) and t.last > 0 else None
+        bid = t.bid if t.bid and not math.isnan(t.bid) and t.bid > 0 else None
+        ask = t.ask if t.ask and not math.isnan(t.ask) and t.ask > 0 else None
+        close = t.close if t.close and not math.isnan(t.close) and t.close > 0 else None
+        if last is None:
+            last = bid or ask or close
+        if last is None:
+            return None
+        return {"bid": bid or last, "ask": ask or last, "last": last}
+
     def get_past_trades(self, days=20):
         try:
             start = datetime.now() - timedelta(days=days)

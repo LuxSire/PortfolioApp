@@ -6,17 +6,15 @@ export interface ScoringFactor {
   label: string
   // Weight [0, 1] applied to this factor for a ticker outside every
   // special sector below / a Financials-sector ticker / a Utilities-
-  // sector ticker / a Real-Estate-sector ticker / a high-growth
-  // pre-profitability ticker (revenueGrowth > 20% AND negative current
-  // EV/EBITDA) respectively (see scoring.py's STANDARD_WEIGHTS/
-  // FINANCIALS_WEIGHTS/UTILITIES_WEIGHTS/REAL_ESTATE_WEIGHTS/
-  // GROWTH_WEIGHTS and is_financials_sector/is_utilities_sector/
-  // is_real_estate_sector/is_growth_cohort). Each column sums to 1.0
+  // sector ticker / a high-growth pre-profitability ticker
+  // (revenueGrowth > 20% AND negative current EV/EBITDA) respectively
+  // (see scoring.py's STANDARD_WEIGHTS/FINANCIALS_WEIGHTS/
+  // UTILITIES_WEIGHTS/GROWTH_WEIGHTS and is_financials_sector/
+  // is_utilities_sector/is_growth_cohort). Each column sums to 1.0
   // across every factor.
   standardWeight: number
   financialsWeight: number
   utilitiesWeight: number
-  realEstateWeight: number
   growthWeight: number
   // Spearman rank IC between this factor's rank and the ticker's ACTUAL
   // forward return, pooled across every archived weekly backtest snapshot
@@ -24,12 +22,45 @@ export interface ScoringFactor {
   // actually did better." null when the backtest hasn't accumulated
   // enough observations yet (e.g. right after a new factor is added).
   ic: number | null
+  // One-sample t-test on ic's own per-week tail-weighted values (same
+  // method as icMonthly's own `t` below, just at the 1-week hold) --
+  // |t| >= ~2 is the usual bar for "probably not noise."
+  icT: number | null
   icObservations: number | null
-  // Same Spearman rank IC, broken down per scoring model (the same five
+  // Same Spearman rank IC, broken down per scoring model (the same four
   // columns as the weights above) instead of pooled across all of them --
   // a factor can read fine overall while being dead, or much stronger,
   // inside just one sector's own weight column.
   icByModel: Record<string, { ic: number | null; icObservations: number | null }>
+  // Same factor, but IC at a ~1-month forward hold instead of 1 week, via
+  // modules.backtest.factor_rank_ic_monthly's within-week-averaged +
+  // t-test method -- NOT directly comparable to `ic` above, which pools
+  // raw pairs across weeks instead (see that function's own docstring
+  // for why: pooling can get contaminated by a week-level common factor
+  // that within-week averaging avoids). `t` is a one-sample t-test on
+  // the per-week IC values; |t| >= ~2 is the usual bar for "probably not
+  // noise." icObservations here counts WEEKS with enough data, not
+  // tickers -- shrinks for the most recent weeks (no full month of
+  // subsequent trading yet) and grows as the archive accumulates.
+  icMonthly: { ic: number | null; t: number | null; icObservations: number | null }
+}
+
+// GET /api/scoring-formula's "composite" field -- the IC of the
+// backtest's own COMBINED ranking (modules.backtest.composite_score_ic /
+// composite_score_ic_monthly: score_rows' weighted sum of that week's
+// factor ranks, re-paired against actual forward return) rather than any
+// one factor in isolation -- what ScoringFormulaTable's old "total IC"
+// stat (a flat sum of each factor's own IC) couldn't show, since it
+// ignores both the weights and the ranking's own diversification across
+// factors. Same shape/semantics as one ScoringFactor's own ic/icByModel/
+// icMonthly fields above, just for the composite instead of a single
+// factor.
+export interface CompositeIC {
+  ic: number | null
+  icT: number | null
+  icObservations: number | null
+  icByModel: Record<string, { ic: number | null; icObservations: number | null }>
+  icMonthly: { ic: number | null; t: number | null; icObservations: number | null }
 }
 
 // GET /api/scoring-formula's "correlation" field -- pairwise Spearman

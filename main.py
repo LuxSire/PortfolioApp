@@ -545,7 +545,7 @@ HISTORY_DIR = os.path.join(OUTPUT_DIR, "history")
 BACKTEST_FILE = os.path.join(OUTPUT_DIR, "backtest.json")
 RECOMMENDATIONS_FILE = os.path.join(OUTPUT_DIR, "recommendations.json")
 SYMBOLS_FILE = "symbols.json"
-MIN_PRICE = 8
+MIN_PRICE = 9
 # Strong Buy/Buy/Sell/Strong Sell -- everything except the broad Hold
 # middle (60% of the ranked universe, see scoring.RATING_THRESHOLDS) and
 # the unranked/NA rows -- scopes both the social-sentiment fetch and the
@@ -553,6 +553,25 @@ MIN_PRICE = 8
 # direction) to be worth the extra network cost, rather than a flat
 # top-N cutoff.
 RATED_FOR_EXTRAS = {"Strong Buy", "Buy", "Sell", "Strong Sell"}
+# Benchmark/hedge tickers the Sharpe-improvement gate (ib_server.py's
+# _tp_sizer_sharpe) needs real daily bars for even though they're not
+# part of the scored universe (SPY is "active": 0 in symbols.json, so it
+# never gets screened/simulated -- it's a benchmark, not a candidate).
+# Without daily bars, _tp_sizer_vol_dollar drops a held position in one
+# of these from the book's own $-P&L replay entirely (<6 bars = excluded,
+# not "assumed flat"), UNDERSTATING portfolio vol if one is ever actually
+# held (explicit instruction, 2026-11-23). Its expected return already
+# defaults to 0 on its own -- no forecast entry in simulations.json for
+# an unscored ticker, and _tp_sizer_sharpe skips a no-forecast ticker's
+# $ contribution from the return numerator while its shares still count
+# in the net_liq denominator, which is already mathematically "assume
+# 0% return" -- so only the price-history gap needed fixing here.
+# Threaded into _prune_inactive_tickers' keep set (so a fetch for one of
+# these is never pruned back out by a later active-only-scoped refresh)
+# and into download_ib_prices/download_all/refresh_ib_daily_history's
+# own default ranked|rated|held scope (so it actually gets fetched in
+# the first place, not just kept once present).
+BENCHMARK_TICKERS = {"SPY"}
 # get_forward_pe's usa_only filter would otherwise silently drop every
 # ticker here, for two different reasons:
 #  - CRSP: yfinance mislabels it foreign-domiciled (reincorporated abroad)
@@ -1290,7 +1309,7 @@ def _prune_inactive_tickers(bars_dict, keep_extra=()):
     Returns a new dict; does not mutate the input. Call sites print how
     many tickers this actually dropped, so a prune is visible in the
     logs, not silent."""
-    keep = set(load_tickers(SYMBOLS_FILE)) | set(keep_extra)
+    keep = set(load_tickers(SYMBOLS_FILE)) | set(keep_extra) | BENCHMARK_TICKERS
     dropped = {t: v for t, v in bars_dict.items() if t not in keep and v}
     if dropped:
         _archive_inactive_bars(dropped)
@@ -1501,7 +1520,7 @@ async def refresh_ib_daily_history(app, tickers=None, overwrite=False, duration=
             return
         try:
             held = {p.contract.symbol for p in await app.ib.reqPositionsAsync() if p.contract.secType == "STK" and p.position != 0}
-            await download_ib_daily_history(app, sorted(ranked | rated | held), duration=duration, force=force)
+            await download_ib_daily_history(app, sorted(ranked | rated | held | BENCHMARK_TICKERS), duration=duration, force=force)
         finally:
             if not was_connected:
                 app.disconnect()
@@ -1539,7 +1558,7 @@ def download_ib_prices():
     something the user chooses to run rather than something a routine
     command silently attempts every time."""
     app = IBApp()
-    asyncio.run(refresh_ib_daily_history(app, load_tickers(SYMBOLS_FILE)))
+    asyncio.run(refresh_ib_daily_history(app, sorted(set(load_tickers(SYMBOLS_FILE)) | BENCHMARK_TICKERS)))
 
 
 async def download_ib_hourly_history(app, tickers):
@@ -2234,7 +2253,9 @@ def download_all(overwrite=False):
     tickers = load_tickers(SYMBOLS_FILE)
     print(f"Loaded {len(tickers)} active tickers from {SYMBOLS_FILE}")
 
-    ib_bar_thread = threading.Thread(target=_run_ib_bar_refresh_in_background, args=(tickers, overwrite), daemon=True)
+    ib_bar_thread = threading.Thread(
+        target=_run_ib_bar_refresh_in_background, args=(sorted(set(tickers) | BENCHMARK_TICKERS), overwrite), daemon=True
+    )
     ib_bar_thread.start()
 
     # 1. fetch raw provider data (yfinance .info + statements)

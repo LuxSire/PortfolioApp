@@ -693,9 +693,75 @@ def analyst_consensus_rank(rows, consensus_scores):
 # ---------------------------------------------------------------------- #
 #  Valuation                                                              #
 # ---------------------------------------------------------------------- #
+# Below this operatingMargins-minus-profitMargins gap, the forward-PE
+# estimate is trusted as-is -- a normal spread from interest/tax drag,
+# not a sign the trailing base (or the forward consensus itself) is
+# distorted by one-off items. Above it, effective_forward_pe below
+# substitutes a margin-based normalized P/E whenever that normalized
+# P/E runs meaningfully (RATIO_THRESHOLD) above the raw forwardPE --
+# i.e. only when the forward estimate itself looks too optimistic
+# relative to what current operating margin actually supports, not
+# just whenever trailing earnings happen to be noisy. Confirmed live
+# against STRA (gap 14.9%, normPE 7.5 vs fwdPE 9.2 -- ratio 0.81, left
+# alone) vs. names like NOG/STX/APO (ratio 2.7-4x, forward substituted).
+MARGIN_GAP_THRESHOLD = 0.10
+MARGIN_GAP_RATIO_THRESHOLD = 1.3
+# Blended effective-tax-rate assumption behind the normalized EPS
+# estimate below -- not each ticker's own real rate (not reliably
+# available here), just a standard corporate-rate midpoint good enough
+# to flag "forward estimate way ahead of what operating margin
+# supports" without pretending to model each company's actual tax
+# situation.
+NORMALIZED_TAX_RATE = 0.23
+
+
+def normalized_pe(d):
+    """price / (revenuePerShare * operatingMargins * (1 - NORMALIZED_TAX_RATE)):
+    a margin-based P/E that ignores trailing/forward EPS entirely and
+    instead asks "what would this trade at if net margin were simply
+    operating margin after a standard tax haircut, with no other
+    below-the-line noise." None if price/revenuePerShare/operatingMargins
+    aren't all usable and positive. See effective_forward_pe for how
+    this is actually used (a cross-check/override, not a standalone
+    factor)."""
+    price = to_float(d.get("price"))
+    rps = to_float(d.get("revenuePerShare"))
+    om = to_float(d.get("operatingMargins"))
+    if price is None or rps is None or om is None or rps <= 0 or om <= 0:
+        return None
+    norm_eps = rps * om * (1 - NORMALIZED_TAX_RATE)
+    if norm_eps <= 0:
+        return None
+    return price / norm_eps
+
+
+def effective_forward_pe(d):
+    """forwardPE, unless the operatingMargins/profitMargins gap exceeds
+    MARGIN_GAP_THRESHOLD AND normalized_pe runs MARGIN_GAP_RATIO_THRESHOLD+
+    above it -- i.e. only when the forward estimate itself looks priced
+    for a margin recovery well beyond what current operating margin
+    supports, not merely whenever trailing earnings are noisy (that noise
+    alone doesn't make the forward number wrong -- see STRA in
+    MARGIN_GAP_THRESHOLD's docstring). Falls back to the raw forwardPE
+    whenever normalized_pe can't be computed."""
+    fwd_pe = to_float(d.get("forwardPE"))
+    if fwd_pe is None or fwd_pe <= 0:
+        return fwd_pe
+    om = to_float(d.get("operatingMargins"))
+    pm = to_float(d.get("profitMargins"))
+    if om is None or pm is None or (om - pm) < MARGIN_GAP_THRESHOLD:
+        return fwd_pe
+    norm_pe = normalized_pe(d)
+    if norm_pe is None or norm_pe / fwd_pe < MARGIN_GAP_RATIO_THRESHOLD:
+        return fwd_pe
+    return norm_pe
+
+
 def pe_rank(rows):
-    """Low forwardPE ranks better; missing ranked worst."""
-    return rank_ascending(rows, lambda d: to_float(d.get("forwardPE")))
+    """Low forwardPE ranks better; missing ranked worst. Uses
+    effective_forward_pe rather than the raw forwardPE field directly --
+    see its docstring."""
+    return rank_ascending(rows, lambda d: effective_forward_pe(d))
 
 
 def _peer_pe_medians(rows):
@@ -718,7 +784,7 @@ def _peer_pe_medians(rows):
     by_group = {}
     for _, d in rows:
         industry = d.get("sector")
-        fwd_pe = to_float(d.get("forwardPE"))
+        fwd_pe = effective_forward_pe(d)
         if not industry or fwd_pe is None or fwd_pe <= 0:
             continue
         by_industry.setdefault(industry, []).append(fwd_pe)
@@ -750,7 +816,7 @@ def industry_pe_rank(rows):
 
     def key(d):
         industry = d.get("sector")
-        fwd_pe = to_float(d.get("forwardPE"))
+        fwd_pe = effective_forward_pe(d)
         if not industry or fwd_pe is None or fwd_pe <= 0:
             return None
         median, n = industry_median.get(industry, (None, 0))
@@ -776,7 +842,7 @@ def sector_pe_rank(rows):
 
     def key(d):
         industry = d.get("sector")
-        fwd_pe = to_float(d.get("forwardPE"))
+        fwd_pe = effective_forward_pe(d)
         if not industry or fwd_pe is None or fwd_pe <= 0:
             return None
         median, n = group_median.get(get_sector_group(industry), (None, 0))
@@ -864,20 +930,47 @@ PEG_NONPOSITIVE_SENTINEL = 1e6
 
 
 def peg_rank(rows):
-    """Low pegRatio ranks better. A non-positive PEG (negative earnings,
-    or zero/negative growth) is a real "not actually cheap" signal, not
-    missing data -- it's ranked worst via PEG_NONPOSITIVE_SENTINEL rather
-    than excluded. A genuinely absent pegRatio is different: IB supplies
-    none for ~25% of the universe, disproportionately growth-stage names,
-    so that's data absence rather than a signal and gets a neutral 0.5
-    (missing=0.5) instead of the worst rank -- same reasoning
-    mean_reversion_rank uses for its own structurally-different missing
-    case."""
+    """HIGH PEG ranks better -- CONTRARIAN (explicit instruction,
+    2026-11-22, after rebuilding PEG on corroborated inputs -- see below
+    -- made the backtest's backwards reading even more pronounced:
+    weekly IC -0.054/t=-1.34, monthly IC -0.096/t=-5.46, both worse than
+    the original raw-pegRatio version's -0.007/-0.050). A low PEG means
+    the market is pricing in large, hard-to-replicate growth; when that
+    growth merely meets consensus (the typical case) there's nothing
+    left to re-rate the stock higher on, and any wobble gets punished
+    hard -- "priced for perfection," the same shape and reasoning as
+    exp_revenue_growth_rank's own contrarian flip (2026-11-13).
+
+    PEG here is OUR OWN effective_forward_pe(d) / reconciled_growth_rate
+    (d), not IB's raw pegRatio -- effective_forward_pe (see that
+    function) substitutes a margin-based normalized PE when the raw
+    forwardPE runs well ahead of what current operating margin supports;
+    reconciled_growth_rate (see that function, factored out of
+    growth_rank) caps revenueGrowth at trailing earningsGrowth, catching
+    inorganic/low-quality top-line growth (DKS-style). This was meant to
+    fix PEG's disregard for growth quality -- it does, but the backtest
+    shows a more coherent "cheap relative to real, durable growth"
+    reading is if anything a stronger contrarian signal here, not a
+    weaker one.
+
+    A non-positive PEG (pe<=0, a data artifact -- forwardPE is already
+    filtered positive upstream) is not a real priced-for-perfection case
+    either way, so it's forced to the worst end regardless of direction
+    via a sentinel on the pre-negation side. A missing
+    reconciled_growth_rate (no revenueGrowth on file, or growth <= 0) is
+    different again: that's data absence/a non-growth case rather than a
+    mispriced signal, so it gets a neutral 0.5 (missing=0.5) instead of
+    the worst rank -- same reasoning mean_reversion_rank uses for its own
+    structurally-different missing case."""
     def key(d):
-        peg = to_float(d.get("pegRatio"))
-        if peg is None:
+        growth = reconciled_growth_rate(d)
+        if growth is None:
             return None
-        return peg if peg > 0 else PEG_NONPOSITIVE_SENTINEL
+        pe = effective_forward_pe(d)
+        if pe is None:
+            return None
+        peg = pe / growth
+        return -peg if peg > 0 else -PEG_NONPOSITIVE_SENTINEL
 
     return rank_ascending(rows, key, missing=0.5)
 
@@ -1026,47 +1119,46 @@ def eps_volatility_rank(rows):
 GROWTH_CAP = 3.0
 
 
-def growth_rank(rows):
-    """High revenueGrowth ranks better; negative growth ranked worst, not
-    just low. Capped at GROWTH_CAP before ranking so a near-zero-revenue
-    base-effect artifact (a ratio that reads in the thousands of percent)
-    can't claim the single best rank ahead of a company with a real,
-    still-exceptional growth number -- see GROWTH_CAP's own comment.
-
-    revenueGrowth here is corroborated against trailing earningsGrowth:
-    when earnings grew slower than revenue (or shrank), revenue growth is
+def reconciled_growth_rate(d):
+    """revenueGrowth corroborated against trailing earningsGrowth: when
+    earnings grew slower than revenue (or shrank), revenue growth is
     credited only up to max(earningsGrowth, 0). That catches inorganic /
     low-quality top-line growth -- an all-cash acquisition (DKS: +53%
     revenueGrowth / -26% earningsGrowth from the Foot Locker deal, then
     -27% the next week), a low-margin roll-up, unprofitable expansion, or
     an all-stock deal where issuance inflates the total-company figure.
-    Missing earningsGrowth just means no corroboration cap.
+    Missing earningsGrowth just means no corroboration cap. Capped at
+    GROWTH_CAP (both legs, for symmetry) so a near-zero-revenue base-
+    effect artifact can't dominate -- see GROWTH_CAP's own comment.
 
     Both revenueGrowth and earningsGrowth are the RECONCILED figures by
     the time they reach here (see modules.derive) -- a recency-weighted
     trailing-quarter blend for revenue, a 0.5 Q + 0.5 filed-FY blend for
     earnings, each with a Tier-A corruption override -- not Yahoo's raw
     single-quarter ratios. The raw quarterly figures stay visible as
-    earningsGrowthQ / the R_ columns."""
+    earningsGrowthQ / the R_ columns.
+
+    Factored out of growth_rank so peg_rank can build its own PEG on this
+    corroborated figure instead of IB's raw pegRatio (see peg_rank)."""
+    value = to_float(d.get("revenueGrowth"))
+    if value is None or value <= 0:
+        return None
+    value = min(value, GROWTH_CAP)
+    earnings = to_float(d.get("earningsGrowth"))
+    if earnings is not None:
+        earnings = min(earnings, GROWTH_CAP)
+        if earnings < value:
+            value = min(value, max(earnings, 0.0))
+    return value if value > 0 else None
+
+
+def growth_rank(rows):
+    """High revenueGrowth ranks better; negative growth ranked worst, not
+    just low. See reconciled_growth_rate for the corroboration-against-
+    earnings and capping logic applied before ranking."""
     def key(d):
-        value = to_float(d.get("revenueGrowth"))
-        if value is None or value <= 0:
-            return None
-        value = min(value, GROWTH_CAP)
-        earnings = to_float(d.get("earningsGrowth"))
-        # Capped at GROWTH_CAP too, for symmetry with revenueGrowth's own
-        # cap above -- defense-in-depth, not a live fix: the cap below
-        # only ever activates when earnings < value (an extreme large
-        # positive earnings never triggers it) and max(earnings, 0.0)
-        # already floors the DOWN side at zero regardless of magnitude,
-        # so an artifact-driven -5000% already has the identical effect
-        # as a genuine -20%. Capping here just keeps both legs of this
-        # comparison on the same bounded scale.
-        if earnings is not None:
-            earnings = min(earnings, GROWTH_CAP)
-            if earnings < value:
-                value = min(value, max(earnings, 0.0))
-        return -value
+        value = reconciled_growth_rate(d)
+        return -value if value is not None else None
     return rank_ascending(rows, key)
 
 
@@ -1382,12 +1474,25 @@ def analyst_conviction_rank(rows, consensus_scores=None):
     recommendationMean's 0.01 to "mean_reversion" (Reversal Score, the
     single strongest validated predictor this session), targetDispersion's
     0.01 to "momentum" (Trend Score, also strongly validated once tuned to
-    the right horizon) -- see FACTOR_WEIGHTS' own rows."""
+    the right horizon) -- see FACTOR_WEIGHTS' own rows.
+
+    UPDATE 3 (explicit instruction, 2026-11-18): revived as a CONTRARIAN
+    factor at 2% weight (funded by short_interest_rank's own -2pp, see
+    FACTOR_WEIGHTS' own comment), on the same logic already applied to
+    that factor and to sector_relative_strength_rank -- a consensus
+    already heavily bullish is a crowded trade with the easy upside
+    priced in, not a genuine edge, the same "fade what's already loved"
+    read targetUpside's own removal above was ABOUT TO be read as (stale-
+    target lag) but didn't actually apply to: consensus_scores doesn't
+    share that lag mechanism, so a flat reversal of its sign is a fresh
+    hypothesis, not a retry of the same discredited leg. Sign simply
+    flipped from the old (bullish-is-good) ranking -- high consensus now
+    ranks WORST, not best."""
     consensus_scores = consensus_scores or {}
     consensus_augmented = [(symbol, {**d, "_consensusScore": consensus_scores.get(symbol)}) for symbol, d in rows]
     consensus_ranks = rank_ascending(
         consensus_augmented,
-        lambda d: -d["_consensusScore"] if d.get("_consensusScore") is not None else None,
+        lambda d: d["_consensusScore"] if d.get("_consensusScore") is not None else None,
         missing=0.5,
     )
 
@@ -1494,19 +1599,32 @@ def load_short_interest_scores(short_interest_file, raw_data_file, short_volume_
 
 
 def short_interest_rank(rows, short_interest_scores):
-    """Average of high pct-of-float and high change-percent ranks (see
+    """Average of low pct-of-float and low change-percent ranks (see
     load_short_interest_scores for where both come from); missing ranked
-    worst. Deliberately the opposite direction of every other factor here
-    -- this is a contrarian/squeeze-potential bet (the more a stock is
-    shorted, and the faster that position is BUILDING, the better it
-    scores), not a quality signal. pctOfFloat (short interest normalized
-    to tradable float) is the standard, cross-company-comparable
-    short-interest metric; changePercent adds a momentum read pctOfFloat
-    doesn't have on its own -- a short position still building (positive
-    changePercent) is a stronger contrarian setup than one already
-    unwinding (negative), even at the same current level. Averaging ranks
-    (not raw values, which are on incompatible scales) blends both
-    dimensions equally.
+    worst. UPDATE (reverted to a plain quality signal, explicit
+    instruction 2026-11-20): this used to be run contrarian/squeeze-
+    potential (high short interest, and a position still BUILDING,
+    scored BETTER) -- flipped back to the standard direction (low short
+    interest, and a position shrinking, scores better) after checking
+    its live rank-IC under the contrarian framing: overall -0.027 (t
+    -1.08), and backwards (negative) in Standard/Financials/Utilities
+    alike, only barely positive in Real Estate -- not significant either
+    way (|t| < 2), but directionally the squeeze thesis wasn't showing up
+    in this data, while flipping the sign (exactly negating IC/t, since
+    Spearman correlation flips sign under a monotonic rank reversal)
+    lands positive in those same three models. Neither direction clears
+    the usual significance bar, so this is a priors call, not a proven
+    one: picked the direction that's at least pointing the ordinary
+    "heavily/increasingly shorted names tend to lag" way rather than the
+    one measured backwards against this project's own data.
+
+    pctOfFloat (short interest normalized to tradable float) is the
+    standard, cross-company-comparable short-interest metric;
+    changePercent adds a momentum read pctOfFloat doesn't have on its own
+    -- a position still shrinking (negative changePercent) is now the
+    better side, same as a lower absolute level. Averaging ranks (not raw
+    values, which are on incompatible scales) blends both dimensions
+    equally.
 
     daysToCover was a third leg here -- pulled out into its own standalone
     days_to_cover_rank/FACTOR_WEIGHTS["days_to_cover"] instead (explicit
@@ -1520,10 +1638,12 @@ def short_interest_rank(rows, short_interest_scores):
     captures a real, different dimension (how much actual squeeze
     pressure a given short position carries, not just its size), it just
     needs its own independently-checkable weight rather than diluting
-    this one."""
+    this one. NOTE: days_to_cover_rank/short_volume_ratio_rank are STILL
+    run contrarian (high ranks better) -- this reversal is scoped to this
+    function's own two legs only, not re-checked for the other two."""
     augmented = [(symbol, {**d, **(short_interest_scores.get(symbol) or {})}) for symbol, d in rows]
-    pct_float_ranks = rank_ascending(augmented, high_is_better_key("pctOfFloat"))
-    change_pct_ranks = rank_ascending(augmented, high_is_better_key("changePercent"))
+    pct_float_ranks = rank_ascending(augmented, lambda d: to_float(d.get("pctOfFloat")))
+    change_pct_ranks = rank_ascending(augmented, lambda d: to_float(d.get("changePercent")))
     return {
         symbol: (pct_float_ranks[symbol] + change_pct_ranks[symbol]) / 2
         for symbol, _ in rows
@@ -1766,57 +1886,6 @@ def is_utilities_sector(sector):
         return True
     lower = sector.lower()
     return any(k in lower for k in _UTILITIES_KEYWORDS)
-
-
-# Same idea again, for the broad Real Estate group (sectorGroups.js's own
-# EXACT map entries that resolve to "Real Estate").
-REAL_ESTATE_SECTORS = {
-    "REIT - Diversified",
-    "REIT - Healthcare Facilities",
-    "REIT - Hotel & Motel",
-    "REIT - Industrial",
-    "REIT - Mortgage",
-    "REIT - Office",
-    "REIT - Residential",
-    "REIT - Retail",
-    "REIT - Specialty",
-    "Real Estate - Development",
-    "Real Estate - Diversified",
-    "Real Estate Services",
-}
-_REAL_ESTATE_KEYWORDS = ("reit", "real estate")
-
-
-def is_real_estate_sector(sector):
-    """True for a curated `sector` in the broad Real Estate group -- what
-    score_rows uses to pick REAL_ESTATE_WEIGHTS over STANDARD_WEIGHTS
-    (same shape as FINANCIALS_WEIGHTS -- see that column's own comment --
-    except pe/fcf are left at their standard 5% each rather than also
-    zeroing fcf out). Addresses the same missing-data problem
-    is_financials_sector does, confirmed live for mortgage REITs (18
-    tickers) specifically: 0/18 have enterpriseToEbitda or priceToFCF
-    coverage from Yahoo at all (they're financial institutions holding
-    mortgage-backed securities, not physical-property businesses), and
-    ev_ebitda_rank's average percentile across them was 1.000 -- the
-    single worst possible score, every time. Equity REITs separately run
-    heavy non-cash real-estate depreciation through GAAP net income
-    (the reason the industry itself reports FFO/AFFO instead of EPS),
-    which understates roe_rank/pe_vs_trailing_rank and inflates
-    peg_rank (confirmed live: peg_rank's own average across all of Real
-    Estate was 0.830, the worst-skewed factor checked for this sector) --
-    a real distortion, but a deliberately different one from the
-    missing-data case above, and NOT addressed by REAL_ESTATE_WEIGHTS:
-    explicit call not to build a third, more targeted formula for it.
-    UPDATE: addressed at the data layer instead of the weights -- for equity
-    REITs derive.reconcile_reit_ffo now replaces GAAP EPS with approximate FFO
-    per share (net income + D&A) before scoring, so P/E, sector P/E, PEG,
-    earnings growth, EPS volatility and the simulation all read P/FFO / FFO growth."""
-    if not sector:
-        return False
-    if sector in REAL_ESTATE_SECTORS:
-        return True
-    lower = sector.lower()
-    return any(k in lower for k in _REAL_ESTATE_KEYWORDS)
 
 
 # Minimum trailing revenue growth for the Growth column (see
@@ -2095,7 +2164,7 @@ FACTOR_WEIGHTS = {
     # backtest rank-IC check -- modules.backtest.factor_rank_ic -- showing
     # pe at +0.040, one of the stronger single-factor readings at one of
     # the thinnest weights). Funded by exp_revenue_growth's -1pp below.
-    "pe": ("Forward P/E", 0.03, 0.03, 0.03, 0.03, 0.03),
+    "pe": ("Forward P/E", 0.03, 0.03, 0.03, 0.03),
     # Split into two independently-weighted factors (explicit instruction,
     # 2026-10-30) from the single combined industry-then-sector-fallback
     # sector_pe this replaces -- industry_pe_rank/sector_pe_rank no longer
@@ -2105,15 +2174,27 @@ FACTOR_WEIGHTS = {
     # unchanged): Standard 5->2/3, Financials 12->5/7, Utilities 8->3/5,
     # Real Estate 7->3/4, Growth 6->2/4. Then +1pp industry_pe/-1pp
     # sector_pe everywhere (explicit instruction, 2026-10-31).
-    "industry_pe": ("Forward P/E vs. granular industry peer-median", 0.03, 0.06, 0.04, 0.04, 0.03),
-    "sector_pe": ("Forward P/E vs. broad sector-group peer-median", 0.02, 0.06, 0.04, 0.03, 0.03),
+    "industry_pe": ("Forward P/E vs. granular industry peer-median", 0.03, 0.06, 0.04, 0.03),
+    "sector_pe": ("Forward P/E vs. broad sector-group peer-median", 0.02, 0.06, 0.04, 0.03),
     # RealEstate 5%->2% (explicit instruction, 2026-10-25), funding
     # ev_ebitda's own +3pp in RealEstate below.
-    "eps_volatility": ("Yearly EPS volatility", 0.05, 0.05, 0.05, 0.02, 0.0),
+    "eps_volatility": ("Yearly EPS volatility", 0.05, 0.05, 0.05, 0.0),
     # Financials 0%->1%, RealEstate 5%->6%, Growth 5%->7% (explicit
     # instruction, 2026-10-25) -- the exact weight trimmed off growth's
     # own cut above in each of those three columns.
-    "fcf": ("Price/FCF", 0.05, 0.01, 0.0, 0.06, 0.07),
+    # RealEstate 6%->25% (explicit instruction, 2026-11-15) -- absorbs the
+    # entire 19pp zeroed out of forecast_return/sim_sharpe_ratio in THIS
+    # column (see both factors' own RealEstate comments): the simulation's
+    # IC is backwards for RealEstate (confirmed live, both factors
+    # negative every week pooled), so rather than spread that weight thin
+    # across several factors, it all goes to the single factor already
+    # shown to work well for this sector's own capital-intensive, debt-
+    # heavy structure. RealEstate 25%->15% (explicit instruction,
+    # 2026-11-16) -- funds exp_revenue_growth's own +10pp in that same
+    # column below.
+    # Financials 1%->5% (explicit instruction, 2026-11-18), funded by
+    # eps_trend's own -4pp in that same column below.
+    "fcf": ("Price/FCF", 0.05, 0.05, 0.0, 0.07),
     # RealEstate 0%->3% (explicit instruction, 2026-10-25), funded by
     # eps_volatility's own cut above. Growth 0%->3%, funded by
     # forecast_return's own -3pp below.
@@ -2121,21 +2202,30 @@ FACTOR_WEIGHTS = {
     # there, the strongest reading of any Financials factor, previously
     # weighted at zero. Funded 1pp each from pe_vs_trailing and debt
     # below (both negative IC in Financials).
-    "ev_ebitda": ("EV/EBITDA", 0.04, 0.02, 0.05, 0.03, 0.03),
+    "ev_ebitda": ("EV/EBITDA", 0.04, 0.02, 0.05, 0.03),
     # 3%->2% everywhere (explicit instruction, 2026-10-24), funding half of
     # sector_rel_strength's new 2% weight below -- see that factor's own
     # comment for the other half (earnings_growth 6%->5%).
-    "momentum": ("Reversal (next-day: close location, RSI(2), 3-day return)", 0.02, 0.02, 0.02, 0.02, 0.02),
+    "momentum": ("Reversal (next-day: close location, RSI(2), 3-day return)", 0.02, 0.02, 0.02, 0.02),
     # Utilities 8%->10% (explicit instruction, 2026-10-25), funded by
     # roe's own cut below.
-    "eps_trend": ("EPS-estimate revision trend", 0.08, 0.16, 0.10, 0.11, 0.11),
+    # Financials 16%->12% (explicit instruction, 2026-11-18), funding
+    # fcf's own +4pp in that same column above.
+    "eps_trend": ("EPS-estimate revision trend", 0.08, 0.12, 0.10, 0.11),
     # 1%->0% everywhere (explicit instruction, 2026-10-29): this factor is
     # now just a static 2-year Eulerpool consensus-rating average (its
     # other two legs, targetUpside and recommendationMean/dispersion, were
     # already dropped earlier this session for backwards/null IC -- see
     # analyst_conviction_rank's own docstring) and wasn't worth keeping at
     # even 1%. Moved to earnings_pead's own +1pp below.
-    "analyst": ("Analyst conviction", 0.00, 0.00, 0.00, 0.00, 0.00),
+    # 0%->2% everywhere (explicit instruction, 2026-11-18): revived as a
+    # CONTRARIAN factor (analyst_conviction_rank's own sign flipped, see
+    # that function's UPDATE 3) -- funded by short_interest's own -2pp
+    # below, the two now sharing the same "fade the crowded consensus"
+    # logic.
+    # 2%->3% everywhere (explicit instruction, 2026-12-01), funded by
+    # earnings_surprise's own -1pp below.
+    "analyst": ("Analyst conviction (contrarian)", 0.03, 0.03, 0.03, 0.03),
     # Growth 19%->16% (explicit instruction, 2026-10-25), funding
     # ev_ebitda's own +3pp in Growth above.
     # +2pp everywhere (explicit instruction, 2026-11-07), funded by
@@ -2154,8 +2244,30 @@ FACTOR_WEIGHTS = {
     # sim_sharpe_ratio's new weight below -- both read the SAME
     # modules.simulations Monte Carlo output, just risk-adjusted vs. not.
     # Trimmed ANOTHER 1pp everywhere (explicit instruction, 2026-11-15) to
-    # fund exp_revenue_growth's own +1pp below.
-    "forecast_return": ("Simulations (sim return)", 0.17, 0.17, 0.17, 0.17, 0.17),
+    # fund exp_revenue_growth's own +1pp below. Trimmed a FURTHER 2pp
+    # everywhere (explicit instruction, 2026-11-15, same day) to fund
+    # sim_sharpe_ratio's own +2pp below -- the risk-adjusted leg keeps
+    # outperforming the raw-return leg's own backtest IC (0.0284 vs 0.0165
+    # on the same 13-week pooled sample at the time), and still-visible
+    # extreme simReturn outliers (CDNL/SNDK-style) needed more weight
+    # shifted toward the leg that organically discounts them (dividing by
+    # simReturnVol -- see that factor's own docstring) rather than relying
+    # solely on the target-PE blend's own soft (scale=4.0) correction.
+    # RealEstate 15%->0% (explicit instruction, 2026-11-15) -- the
+    # simulation's IC reads consistently backwards for RealEstate (both
+    # this factor and sim_sharpe_ratio, every week pooled); moved entirely
+    # to fcf's own +19pp in that column instead of spreading it thin.
+    # Growth 15%->0% (explicit instruction, 2026-11-15, same day) -- same
+    # backwards-IC reasoning extends to Growth; see sim_sharpe_ratio's own
+    # Growth comment below for where this column's combined 19pp went.
+    # Standard/Financials/Utilities 15%->13% (explicit instruction,
+    # 2026-11-15) -- funds exp_revenue_growth's own +2pp in those same
+    # three columns below (RealEstate/Growth already at 0% here, so left
+    # unchanged rather than going negative). Then 13%->10% (explicit
+    # instruction, 2026-11-16, same reasoning -- RealEstate/Growth left
+    # unchanged again) -- funds sim_sharpe_ratio's own +3pp in those same
+    # three columns below.
+    "forecast_return": ("Simulations (sim return)", 0.07, 0.07, 0.07, 0.00),
     # PLAIN simReturn/simReturnVol (NOT simSharpe's own Modified/Israelsen
     # version) -- see sim_sharpe_ratio_rank's own docstring for why the
     # plain ratio, not the Modified one, is the correct choice for a
@@ -2164,9 +2276,22 @@ FACTOR_WEIGHTS = {
     # 2026-11-15) -- funded by removing the standalone operating_margin
     # factor (a duplicate of margin_rank's existing blended profit/
     # operating/gross average, see that function's own comment) and
-    # handing its 1pp here instead.
-    "sim_sharpe_ratio": ("Simulations (risk-adjusted)", 0.02, 0.02, 0.02, 0.02, 0.02),
-    "sim_prob_above": ("Simulations (% paths above price)", 0.00, 0.00, 0.00, 0.00, 0.00),
+    # handing its 1pp here instead. 2%->4% everywhere (explicit
+    # instruction, 2026-11-15, same day) -- funded by trimming
+    # forecast_return's own -2pp above.
+    # RealEstate 4%->0% (explicit instruction, 2026-11-15) -- same reason
+    # as forecast_return's own RealEstate cut above, same destination.
+    # Growth 4%->0% (explicit instruction, 2026-11-15, same day) -- same
+    # backwards-IC reasoning as RealEstate. Combined with forecast_return's
+    # own -15pp above, this column's freed 19pp is split 3pp each onto
+    # earnings_surprise/earnings_pead/exp_revenue_growth/fair_value (12pp)
+    # and the remaining 7pp onto trailing_ps -- see each of those factors'
+    # own Growth comment. Standard/Financials/Utilities 4%->7% (explicit
+    # instruction, 2026-11-16) -- funded by trimming forecast_return's own
+    # -3pp in those same three columns above (RealEstate/Growth left
+    # unchanged, already at 0% there).
+    "sim_sharpe_ratio": ("Simulations (risk-adjusted)", 0.10, 0.10, 0.10, 0.00),
+    "sim_prob_above": ("Simulations (% paths above price)", 0.00, 0.00, 0.00, 0.00),
     # Trimmed in Standard only (3%->2%) to help fund earnings_surprise/
     # earnings_pead, alongside short_interest -- explicit instruction to
     # keep short_interest at a 2% floor rather than cutting it to 0% in
@@ -2176,18 +2301,27 @@ FACTOR_WEIGHTS = {
     # one.
     # Financials 2%->1% (explicit instruction, 2026-10-25, IC -0.089 there)
     # -- half of ev_ebitda's funding above.
-    "pe_vs_trailing": ("Forward P/E vs. Trailing P/E", 0.02, 0.01, 0.02, 0.03, 0.0),
+    "pe_vs_trailing": ("Forward P/E vs. Trailing P/E", 0.02, 0.01, 0.02, 0.0),
     # Standard 0%->1% (explicit instruction, 2026-10-25), funded by
     # liquidity's own cut below (2%->1%). Then Standard/Utilities/Growth
     # +2pp each (explicit instruction, 2026-10-25), funded by debt's own
     # cut below (7%->5% in those three columns) -- debt carried one of the
     # largest weights in the table (7%) against a dead/backwards IC
     # (-0.009), peg tested positive (+0.005).
-    "peg": ("PEG ratio", 0.03, 0.05, 0.04, 0.02, 0.03),
+    # All five columns -1pp (explicit instruction, 2026-11-22), funding
+    # guidance's own +1pp below -- after peg_rank's contrarian flip (see
+    # that function's own comment) its weight is still live, just no
+    # longer trusted at its old size for a factor confirmed backwards on
+    # two separate internal signal designs.
+    "peg": ("PEG ratio", 0.02, 0.04, 0.03, 0.02),
     # Growth 1%->4% (explicit instruction, 2026-10-25, IC +0.119 there --
     # one of the strongest readings in that column, previously thin).
-    # Funded by growth's own -3pp below.
-    "trailing_ps": ("Trailing P/S", 0.01, 0.01, 0.01, 0.01, 0.04),
+    # Funded by growth's own -3pp below. Then 4%->11% (explicit
+    # instruction, 2026-11-15) -- the remainder of forecast_return/
+    # sim_sharpe_ratio's combined -19pp in Growth (see those two factors'
+    # own comments) after 3pp apiece went to earnings_surprise/
+    # earnings_pead/exp_revenue_growth/fair_value.
+    "trailing_ps": ("Trailing P/S", 0.01, 0.01, 0.01, 0.11),
     # Financials/RealEstate/Growth down to 5% (explicit instruction,
     # 2026-10-25: Financials 6%->5%, RealEstate 6%->5%, Growth 7%->5%),
     # funding fcf's own matching gains below.
@@ -2198,20 +2332,25 @@ FACTOR_WEIGHTS = {
     # (explicit instruction, 2026-10-31) to fund short_volume_ratio's new
     # standalone weight below: Standard 4->2, Financials 5->3, Utilities
     # 2->1, RealEstate 5->3, Growth 2->0.
-    "growth": ("Revenue growth", 0.02, 0.03, 0.01, 0.03, 0.00),
+    "growth": ("Revenue growth", 0.02, 0.03, 0.01, 0.00),
     # 6%->5% everywhere (explicit instruction, 2026-10-24) -- the other half
     # of sector_rel_strength's funding, see momentum's own comment above.
     # 5%->3% everywhere (explicit instruction, 2026-11-13) -- funds
     # exp_revenue_growth's own flip-to-contrarian +2pp above.
     # 3%->2% everywhere (explicit instruction, 2026-11-15).
-    "earnings_growth": ("Earnings growth", 0.02, 0.02, 0.02, 0.02, 0.02),
+    "earnings_growth": ("Earnings growth", 0.02, 0.02, 0.02, 0.02),
     # New factor (explicit instruction, 2026-10-24): sector relative
     # strength vs. market, 60bd trailing, contrarian (see
     # modules.derive.reconcile_sector_relative_strength for the evidence).
     # 2% in every column, funded by trimming momentum 3%->2% and
     # earnings_growth 6%->5% everywhere (1pp each).
-    "sector_rel_strength": ("Sector relative strength vs. market (60bd, contrarian)", 0.02, 0.02, 0.02, 0.02, 0.02),
-    "earnings_surprise": ("Earnings surprise track record (beat/miss history)", 0.02, 0.02, 0.02, 0.02, 0.02),
+    "sector_rel_strength": ("Sector relative strength vs. market (60bd, contrarian)", 0.02, 0.02, 0.02, 0.02),
+    # Growth 2%->5% (explicit instruction, 2026-11-15) -- one of the four
+    # +3pp destinations for forecast_return/sim_sharpe_ratio's combined
+    # -19pp cut in Growth (see those two factors' own comments).
+    # -1pp everywhere (explicit instruction, 2026-12-01), funding analyst's
+    # own +1pp above.
+    "earnings_surprise": ("Earnings surprise track record (beat/miss history)", 0.01, 0.01, 0.01, 0.04),
     # 2%->3% everywhere (explicit instruction, 2026-10-29, after the short
     # book's worst performers that week clustered around names with a
     # recent positive surprise AND a strongly positive PEAD reading --
@@ -2219,7 +2358,9 @@ FACTOR_WEIGHTS = {
     # discouraging at 2%. Funded by exp_revenue_growth's own -1pp below.
     # Then 3%->4% everywhere (explicit instruction, 2026-10-29), funded by
     # analyst's own -1pp above (a largely spent factor, see its comment).
-    "earnings_pead": ("Post-earnings-announcement drift (most recent surprise)", 0.04, 0.04, 0.04, 0.04, 0.04),
+    # Growth 4%->7% (explicit instruction, 2026-11-15) -- same destination
+    # set as earnings_surprise's own +3pp above.
+    "earnings_pead": ("Post-earnings-announcement drift (most recent surprise)", 0.04, 0.04, 0.04, 0.07),
     # 4%->3% (2026-10-24, funded short_interest's +1pp) then 3%->2%
     # everywhere (explicit instruction, 2026-10-25, backed by the backtest
     # rank-IC check showing this as the single worst factor at -0.092 --
@@ -2234,19 +2375,30 @@ FACTOR_WEIGHTS = {
     # -0.0756 at the old polarity, one of the larger-magnitude readings in
     # the whole table) -- funded by trimming earnings_growth's own -2pp
     # below. 2%->3% everywhere (explicit instruction, 2026-11-15), funded
-    # by trimming forecast_return's own -1pp above.
-    "exp_revenue_growth": ("Eulerpool expected revenue growth (forward consensus, contrarian)", 0.03, 0.03, 0.03, 0.03, 0.03),
+    # by trimming forecast_return's own -1pp above. Growth 3%->6%
+    # (explicit instruction, 2026-11-15, same day) -- same destination
+    # set as earnings_surprise/earnings_pead's own +3pp above. Then
+    # Standard/Financials/Utilities 3%->5% (explicit instruction,
+    # 2026-11-15, same day) -- funded by forecast_return's own -2pp in
+    # those same three columns above (RealEstate/Growth left unchanged,
+    # since forecast_return there is already 0%). RealEstate 3%->13%
+    # (explicit instruction, 2026-11-16) -- funded by trimming fcf's own
+    # -10pp in that same column above.
+    # Financials/Utilities 5%->6% each (explicit instruction, 2026-11-28),
+    # funded by insiders' own -1pp/-1pp below (zeroed out entirely --
+    # see that factor's own comment for why).
+    "exp_revenue_growth": ("Eulerpool expected revenue growth (forward consensus, contrarian)", 0.05, 0.06, 0.06, 0.06),
     # Standard/Utilities/Growth 7%->5% (explicit instruction, 2026-10-25),
     # funding peg's +2pp above -- see peg's own comment.
     # Financials 2%->1% (explicit instruction, 2026-10-25, IC -0.047
     # there) -- the other half of ev_ebitda's funding above.
-    "debt": ("Debt/equity vs. sector average", 0.05, 0.01, 0.05, 0.02, 0.05),
+    "debt": ("Debt/equity vs. sector average", 0.05, 0.01, 0.05, 0.05),
     # Growth only, trimmed 2%->1% -- covers the last 1pp of insiders' cut
     # below that its own weight couldn't absorb (Growth's insiders was
     # only 1% to begin with). Weak but tested (+0.014 to +0.06), had room.
     # Standard also trimmed 2%->1% (explicit instruction, 2026-10-25),
     # funding peg's new 1% above.
-    "liquidity": ("Quick/current ratio", 0.01, 0.0, 0.0, 0.0, 0.01),
+    "liquidity": ("Quick/current ratio", 0.01, 0.0, 0.0, 0.01),
     # Financials/Utilities trimmed (3%->1%, 6%->5%) -- explicit
     # instruction: pe_vs_trailing keeps a 2% floor in both rather than
     # being cut to fund earnings_surprise/earnings_pead, so roe pays that
@@ -2256,7 +2408,7 @@ FACTOR_WEIGHTS = {
     # short_interest's own cut below.
     # Utilities 5%->3% (explicit instruction, 2026-10-25), funding
     # eps_trend's own +2pp above.
-    "roe": ("Return on equity", 0.03, 0.01, 0.03, 0.03, 0.02),
+    "roe": ("Return on equity", 0.03, 0.01, 0.03, 0.02),
     # Cut to help fund earnings_surprise/earnings_pead -- explicit
     # instruction, after confirming live that this factor's own main leg
     # (pctOfFloat) is dead for longs (rho=0.0008, the flattest reading
@@ -2283,7 +2435,11 @@ FACTOR_WEIGHTS = {
     # trimming exp_revenue_growth 4%->3% above.
     # Growth 7%->5% (explicit instruction, 2026-10-25), funding roe's own
     # +2pp above.
-    "short_interest": ("Short interest (contrarian)", 0.05, 0.05, 0.05, 0.05, 0.05),
+    # 5%->3% everywhere (explicit instruction, 2026-11-18), funding
+    # "analyst"'s own +2pp above. Then 3%->2% everywhere (explicit
+    # instruction, 2026-11-18, same day), funding short_volume_ratio's
+    # own +1pp below.
+    "short_interest": ("Short interest", 0.02, 0.02, 0.02, 0.02),
     # New standalone factor (explicit instruction, 2026-11-13), split out
     # of short_interest_rank's own blend (used to be a 1-of-3 leg there --
     # see that function's own docstring) so its rank-IC can be checked
@@ -2292,16 +2448,18 @@ FACTOR_WEIGHTS = {
     # above (that factor's own backwards/dead IC history, see its
     # comment -- an unrelated factor, deliberately not funded by trimming
     # short_interest itself).
-    "days_to_cover": ("Days to cover short position (contrarian)", 0.01, 0.01, 0.01, 0.01, 0.01),
+    "days_to_cover": ("Days to cover short position (contrarian)", 0.01, 0.01, 0.01, 0.01),
     # New standalone factor (explicit instruction, 2026-10-31), split out
     # of short_interest_rank's own blend (used to be a 1-of-4 leg there --
     # see that function's own docstring) so its rank-IC can be checked
     # independently. Funded entirely from growth's own cut above (-2pp
     # everywhere except Utilities, which only gives up -1pp -- hence this
     # factor is 1% there instead of 2%).
-    "short_volume_ratio": ("Short-sale volume ratio (Eulerpool daily tape, contrarian)", 0.02, 0.02, 0.01, 0.02, 0.02),
-    "sentiment": ("News/social sentiment", 0.01, 0.01, 0.01, 0.01, 0.01),
-    "institutional": ("Institutional 13F ownership change (QoQ)", 0.02, 0.02, 0.02, 0.02, 0.05),
+    # 2%->3% everywhere except Utilities (1%->2%) (explicit instruction,
+    # 2026-11-18), funded by short_interest's own -1pp above.
+    "short_volume_ratio": ("Short-sale volume ratio (Eulerpool daily tape, contrarian)", 0.03, 0.03, 0.02, 0.03),
+    "sentiment": ("News/social sentiment", 0.01, 0.01, 0.01, 0.01),
+    "institutional": ("Institutional 13F ownership change (QoQ)", 0.02, 0.02, 0.02, 0.05),
     # Cut 2pp everywhere (1pp in Growth, which only had 1% to begin with --
     # the last 1pp of ITS cut comes from liquidity instead, see that
     # factor's own comment) to fund short_interest's +2pp above --
@@ -2310,16 +2468,27 @@ FACTOR_WEIGHTS = {
     # backwards long-side reading -- if anything made it worse (rho -0.134
     # count-based -> -0.193 dollar-weighted) -- the clearest "give weight
     # away" candidate found this session.
-    "insiders": ("Insider open-market buy/sell activity", 0.0, 0.01, 0.01, 0.01, 0.0),
-    "margin": ("Profit/operating margins", 0.05, 0.0, 0.05, 0.05, 0.05),
-    "fair_value": ("Eulerpool fair-value upside (independent valuation)", 0.03, 0.03, 0.03, 0.03, 0.02),
-    "guidance": ("SEC 8-K management guidance (raise/lower/affirm)", 0.0, 0.0, 0.0, 0.0, 0.0),
+    # Zeroed out everywhere (explicit instruction, 2026-11-28, after
+    # confirming -- see insiders_rank/load_insider_scores' own comments --
+    # this factor reads BACKWARDS on this universe (count-based rho
+    # -0.134, dollar-weighted -0.193 -- worse, not better) and the
+    # Financials/Utilities 1pp it still carried wasn't funding anything
+    # better than that. Moved to exp_revenue_growth's own Financials/
+    # Utilities columns instead (+1pp each, see that factor's own comment).
+    "insiders": ("Insider open-market buy/sell activity", 0.0, 0.0, 0.0, 0.0),
+    "margin": ("Profit/operating margins", 0.05, 0.0, 0.05, 0.05),
+    # Growth 2%->5% (explicit instruction, 2026-11-15) -- same destination
+    # set as earnings_surprise/earnings_pead/exp_revenue_growth's own +3pp
+    # above.
+    "fair_value": ("Eulerpool fair-value upside (independent valuation)", 0.03, 0.03, 0.03, 0.05),
+    # All five columns 0%->1% (explicit instruction, 2026-11-22), funded
+    # by peg's own -1pp above -- first live weight for this factor.
+    "guidance": ("SEC 8-K management guidance (raise/lower/affirm)", 0.01, 0.01, 0.01, 0.01),
 }
 STANDARD_WEIGHTS = {factor: v[1] for factor, v in FACTOR_WEIGHTS.items()}
 FINANCIALS_WEIGHTS = {factor: v[2] for factor, v in FACTOR_WEIGHTS.items()}
 UTILITIES_WEIGHTS = {factor: v[3] for factor, v in FACTOR_WEIGHTS.items()}
-REAL_ESTATE_WEIGHTS = {factor: v[4] for factor, v in FACTOR_WEIGHTS.items()}
-GROWTH_WEIGHTS = {factor: v[5] for factor, v in FACTOR_WEIGHTS.items()}
+GROWTH_WEIGHTS = {factor: v[4] for factor, v in FACTOR_WEIGHTS.items()}
 
 
 def compute_factor_ranks(
@@ -2452,8 +2621,6 @@ def score_rows(
             weights = FINANCIALS_WEIGHTS
         elif is_utilities_sector(sector):
             weights = UTILITIES_WEIGHTS
-        elif is_real_estate_sector(sector):
-            weights = REAL_ESTATE_WEIGHTS
         elif is_growth_cohort(d):
             weights = GROWTH_WEIGHTS
         else:

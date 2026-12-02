@@ -42,6 +42,35 @@ function signClass(v: number | null | undefined): string {
   return v > 0 ? 'good' : v < 0 ? 'bad' : ''
 }
 
+// Same three-tier coloring as the Weekly tab's Portfolio rows (see
+// BacktestingView.tsx's own tierClass) -- dark green beats both baselines,
+// light green beats one, red beats neither; falls back to plain sign
+// coloring when a baseline value is missing that day/overall. Duplicated
+// rather than imported since BacktestingView.tsx doesn't export it.
+function tierClass(
+  value: number | null | undefined,
+  baselineA: number | null | undefined,
+  baselineB: number | null | undefined
+): string {
+  if (value === null || value === undefined) return ''
+  const comparisons: boolean[] = []
+  if (baselineA !== null && baselineA !== undefined) comparisons.push(value > baselineA)
+  if (baselineB !== null && baselineB !== undefined) comparisons.push(value > baselineB)
+  if (comparisons.length === 0) return signClass(value)
+  const beats = comparisons.filter(Boolean).length
+  if (beats === comparisons.length) return 'cell-beats-both'
+  if (beats === 0) return 'cell-worse-both'
+  return 'cell-beats-one'
+}
+
+// Portfolio columns judged against the same two baselines the Weekly tab
+// uses (all_long, allRatedLongShort) -- every other column keeps plain
+// sign coloring (signClass), same as before.
+const PORTFOLIO_KEYS = new Set(['portfolio', 'portfolioRestricted4', 'portfolioRestricted2'])
+function cellClassFor(key: string, value: number | null | undefined, baselineA: number | null | undefined, baselineB: number | null | undefined): string {
+  return PORTFOLIO_KEYS.has(key) ? tierClass(value, baselineA, baselineB) : signClass(value)
+}
+
 function fmtDate(iso: string): string {
   const d = new Date(iso + 'T00:00:00')
   return d.toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' })
@@ -116,7 +145,7 @@ export default function BacktestDailyTable({ weeks }: { weeks: BacktestWeek[] })
             <tr className="backtest-daily-total">
               <td className="col-left">Compounded</td>
               {COLUMNS.map((c) => (
-                <td key={c.key} className={`num ${signClass(totals[c.key].compounded)}`}>
+                <td key={c.key} className={`num ${cellClassFor(c.key, totals[c.key].compounded, totals.all_long.compounded, totals.allRatedLongShort.compounded)}`}>
                   {fmtPct(totals[c.key].compounded)}
                 </td>
               ))}
@@ -124,7 +153,7 @@ export default function BacktestDailyTable({ weeks }: { weeks: BacktestWeek[] })
             <tr className="backtest-daily-total">
               <td className="col-left">Average / day</td>
               {COLUMNS.map((c) => (
-                <td key={c.key} className={`num ${signClass(totals[c.key].avg)}`}>
+                <td key={c.key} className={`num ${cellClassFor(c.key, totals[c.key].avg, totals.all_long.avg, totals.allRatedLongShort.avg)}`}>
                   {fmtPct(totals[c.key].avg)}
                 </td>
               ))}
@@ -132,7 +161,7 @@ export default function BacktestDailyTable({ weeks }: { weeks: BacktestWeek[] })
             <tr className="backtest-daily-total">
               <td className="col-left" title="(1 + Compounded)^(252 / trading days) − 1">Ann. return</td>
               {COLUMNS.map((c) => (
-                <td key={c.key} className={`num ${signClass(totals[c.key].annReturn)}`}>
+                <td key={c.key} className={`num ${cellClassFor(c.key, totals[c.key].annReturn, totals.all_long.annReturn, totals.allRatedLongShort.annReturn)}`}>
                   {fmtPct(totals[c.key].annReturn)}
                 </td>
               ))}
@@ -148,7 +177,7 @@ export default function BacktestDailyTable({ weeks }: { weeks: BacktestWeek[] })
             <tr className="backtest-daily-total">
               <td className="col-left" title="Average daily value ÷ standard deviation × √252, no risk-free rate">Sharpe</td>
               {COLUMNS.map((c) => (
-                <td key={c.key} className={`num ${signClass(totals[c.key].sharpe)}`}>
+                <td key={c.key} className={`num ${cellClassFor(c.key, totals[c.key].sharpe, totals.all_long.sharpe, totals.allRatedLongShort.sharpe)}`}>
                   {totals[c.key].sharpe === null ? '—' : totals[c.key].sharpe!.toFixed(2)}
                 </td>
               ))}
@@ -157,7 +186,7 @@ export default function BacktestDailyTable({ weeks }: { weeks: BacktestWeek[] })
               <tr key={r.date}>
                 <td className="col-left">{fmtDate(r.date)}</td>
                 {COLUMNS.map((c) => (
-                  <td key={c.key} className={`num ${signClass(r.values[c.key])}`}>
+                  <td key={c.key} className={`num ${cellClassFor(c.key, r.values[c.key], r.values.all_long, r.values.allRatedLongShort)}`}>
                     {fmtPct(r.values[c.key])}
                   </td>
                 ))}

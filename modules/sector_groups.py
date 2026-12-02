@@ -231,3 +231,19 @@ def get_sector_group_weighted(sectors):
         group = get_sector_group(entry.get("industry"))
         weights[group] = weights.get(group, 0.0) + (entry.get("weight") or 0.0)
     return weights
+
+
+def sector_weights(row):
+    """row: a ticker's data dict (sorted_screen.csv's `data`, a backtest
+    candidate, a portfolio_optimizer candidate -- anything carrying
+    "sector"/"sectors") -> {broad_group: weight}. Uses row["sectors"]
+    (the curated multi-industry split, see main.apply_sector_overrides)
+    when present, else falls back to a single {group: 1.0} from
+    row["sector"] via get_sector_group. Lets sector-exposure code (net
+    limits, filters) split a blended ticker's exposure fractionally
+    across both groups instead of assigning it wholly to one."""
+    sectors = row.get("sectors")
+    if not sectors:
+        industry = row.get("sector")
+        sectors = [{"industry": industry, "weight": 1.0}] if industry else []
+    return get_sector_group_weighted(sectors)

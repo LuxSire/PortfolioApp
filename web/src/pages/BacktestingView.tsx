@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import {
   GATE_REASON_LABEL,
   GROUPS,
@@ -7,11 +7,13 @@ import {
   RESTRICTED_PCT_4,
   RESTRICTED_PCT_2,
   type Backtest,
+  type BacktestWeek,
   type GateReason,
   type GroupKey,
+  type GroupStats,
   type RestrictedGroupKey,
 } from '../interfaces/IBacktestingView'
-import { getSectorGroup } from '../sectorGroups'
+import { sectorGroupLabel, sectorWeights } from '../sectorGroups'
 import BacktestDailyTable from '../components/BacktestDailyTable'
 
 function fmtPct(v: number | null | undefined): string {
@@ -200,6 +202,22 @@ export default function BacktestingView() {
   const [tickerSearch, setTickerSearch] = useState('')
   // Weekly (the original tables) / Daily (day-by-day portfolio returns).
   const [view, setView] = useState<'weekly' | 'daily'>('weekly')
+  // Broad sector-group filter (explicit instruction) -- 'all' (default) is
+  // every ticker, same as today; any other value restricts every
+  // group/ticker/portfolio-level stat on the page to that one
+  // sectorWeights bucket(s) -- fractionally for a blended ticker.
+  // portfolio/portfolioRestricted4/
+  // portfolioRestricted2 get recomputed too (see the weeks useMemo below,
+  // portfolioOf) -- "how did the Strong Buy/Strong Sell gate's OWN picks
+  // in this sector do," a well-defined slice of the same gated-pick
+  // combination modules/backtest.py's own _portfolio uses, NOT a sector
+  // share of the separate, fixed target_portfolio.json book (that file
+  // isn't touched by this filter at all -- a different, already-selected
+  // list this page doesn't otherwise represent). blockedBreakdown/daily
+  // are still left unfiltered -- a specific blocked-gate breakdown or the
+  // day-by-day series doesn't have as clean a "restricted to sector X"
+  // meaning.
+  const [sectorFilter, setSectorFilter] = useState<string>('all')
 
   useEffect(() => {
     fetch('/backtest.json')
@@ -208,11 +226,103 @@ export default function BacktestingView() {
       .catch(() => setError(true))
   }, [])
 
+  // Every broad sector group actually present in the data, sorted --
+  // populates the filter dropdown without hardcoding (and risking drift
+  // from) sectorGroups.js's own EXACT/KEYWORD_FALLBACKS list.
+  const availableSectors = useMemo(() => {
+    const set = new Set<string>()
+    for (const w of data?.weeks ?? []) {
+      for (const t of w.currentModel.tickers) {
+        for (const g of Object.keys(sectorWeights(t))) set.add(g)
+      }
+    }
+    return [...set].sort()
+  }, [data])
+
   // Full history, oldest-first -- feeds every Compounded/n/avg-ann-vol-
   // Sharpe figure on the page, which always summarizes the WHOLE
   // backtest regardless of which week columns happen to be paged into
-  // view below.
-  const weeks = useMemo(() => data?.weeks ?? [], [data])
+  // view below. Restricted to sectorFilter when set (see its own
+  // comment) -- every downstream useMemo in this component reads `weeks`,
+  // not `data.weeks` directly, so the filter applies everywhere at once
+  // without touching the rendering logic below it.
+  const weeks = useMemo(() => {
+    const raw = data?.weeks ?? []
+    if (sectorFilter === 'all') return raw
+    return raw.map((w): BacktestWeek => {
+      // A ticker with a curated multi-industry split (e.g. SPOT's
+      // Communication Services / Technology blend) contributes
+      // FRACTIONALLY to this sector's stats -- weighted by its own
+      // sectorWeights share -- rather than being wholly included or
+      // excluded by a single hard getSectorGroup bucket (see
+      // sectorGroups.js's own sectorWeights/Python twin
+      // modules/sector_groups.sector_weights for why).
+      const weightOf = (t: (typeof w.currentModel.tickers)[number]) => sectorWeights(t)[sectorFilter] ?? 0
+      const tickers = w.currentModel.tickers.filter((t) => weightOf(t) > 0)
+      const meanReturn = (rows: typeof tickers): GroupStats => {
+        const valid = rows.filter((t) => t.return !== null && t.return !== undefined)
+        const totalWeight = valid.reduce((s, t) => s + weightOf(t), 0)
+        return totalWeight > 0
+          ? { return: valid.reduce((s, t) => s + t.return * weightOf(t), 0) / totalWeight, count: totalWeight }
+          : { return: null, count: 0 }
+      }
+      const groups = GROUPS.reduce(
+        (acc, g) => {
+          acc[g] = meanReturn(tickers.filter((t) => t.group === g))
+          return acc
+        },
+        {} as Record<GroupKey, GroupStats>
+      ) as Record<GroupKey, GroupStats> & Partial<Record<RestrictedGroupKey, GroupStats>>
+      // Same pct-threshold membership as isRestricted2/effectiveGroupLabel
+      // below (modules/backtest.py's RESTRICTED_PCT_4/_2) -- the 5%/2.5%
+      // cuts are strict SUBSETS of long_strong_buy/short_strong_sell, not
+      // their own GroupKey, so they're derived from each ticker's own
+      // `pct` rather than its `group`.
+      groups.long_strong_buy_restricted_4 = meanReturn(
+        tickers.filter((t) => t.group === 'long_strong_buy' && t.pct !== null && t.pct < RESTRICTED_PCT_4)
+      )
+      groups.long_strong_buy_restricted_2 = meanReturn(
+        tickers.filter((t) => t.group === 'long_strong_buy' && t.pct !== null && t.pct < RESTRICTED_PCT_2)
+      )
+      groups.short_strong_sell_restricted_4 = meanReturn(
+        tickers.filter((t) => t.group === 'short_strong_sell' && t.pct !== null && t.pct >= 1 - RESTRICTED_PCT_4)
+      )
+      groups.short_strong_sell_restricted_2 = meanReturn(
+        tickers.filter((t) => t.group === 'short_strong_sell' && t.pct !== null && t.pct >= 1 - RESTRICTED_PCT_2)
+      )
+      // Same dollar-neutral combination modules/backtest.py's own
+      // _portfolio uses (gated Strong Buy long leg + gated Strong Sell
+      // short leg, each already equal-weight, P&L summed) -- restricted
+      // to the optimizer's own picks that happen to fall in this sector,
+      // a well-defined number (unlike a sector slice of the FULL fixed
+      // 30L+30S book, which this intentionally is NOT -- it's "how did
+      // the Strong Buy/Strong Sell gate's picks in this sector do,"
+      // not "this sector's share of the actual target_portfolio.json").
+      // A missing leg (a sector with Strong Buy picks but none that
+      // cleared Strong Sell that week, or vice versa) contributes 0, not
+      // null -- explicit instruction: nullifying the WHOLE combined
+      // return just because one side happened to be empty for this
+      // sector throws away the real P&L the other side DID have. Only
+      // null when BOTH legs are missing (truly nothing to show).
+      const portfolioOf = (longKey: GroupKey | RestrictedGroupKey, shortKey: GroupKey | RestrictedGroupKey): GroupStats => {
+        const sb = groups[longKey]
+        const ss = groups[shortKey]
+        const sbReturn = sb?.return ?? null
+        const ssReturn = ss?.return ?? null
+        return {
+          return: sbReturn === null && ssReturn === null ? null : (sbReturn ?? 0) + (ssReturn ?? 0),
+          count: (sb?.count ?? 0) + (ss?.count ?? 0),
+        }
+      }
+      const portfolio = portfolioOf('long_strong_buy', 'short_strong_sell')
+      const portfolioRestricted4 = portfolioOf('long_strong_buy_restricted_4', 'short_strong_sell_restricted_4')
+      const portfolioRestricted2 = portfolioOf('long_strong_buy_restricted_2', 'short_strong_sell_restricted_2')
+      return {
+        ...w,
+        currentModel: { ...w.currentModel, tickers, groups, portfolio, portfolioRestricted4, portfolioRestricted2 },
+      }
+    })
+  }, [data, sectorFilter])
   const WEEKS_PER_PAGE = 4
   // Newest first, paginated -- explicit instruction: the week columns
   // were only ever going to keep expanding rightward otherwise. Page 0 =
@@ -427,28 +537,38 @@ export default function BacktestingView() {
   // Same population as the "Recommendation groups" table (current-model,
   // rescored) but restricted to actual positions -- *_blocked rows
   // excluded, same reasoning the Portfolio row above already applies --
-  // then bucketed by the broad Yahoo-style sector group (getSectorGroup,
+  // then bucketed by the broad Yahoo-style sector group (sectorWeights,
   // the same grouping SectorFilter/Positions use) instead of long/short.
   // Equal-weight mean of position P&L per sector per week, same sign
   // convention as everywhere else on this page (positive = the call
   // worked, long or short).
   const sectorRows = useMemo(() => {
-    const bySector = new Map<string, Map<string, number[]>>()
+    // A ticker with a curated multi-industry split contributes
+    // fractionally to EACH sector it straddles (see sectorWeights),
+    // rather than being wholly assigned to one -- same approach the
+    // sector filter's own `weeks` useMemo above uses.
+    const bySector = new Map<string, Map<string, [number, number][]>>()
     for (const w of weeks) {
       for (const t of w.currentModel.tickers) {
         if (t.group === 'long_blocked' || t.group === 'short_blocked') continue
-        const sector = getSectorGroup(t.sector ?? undefined)
-        if (!bySector.has(sector)) bySector.set(sector, new Map())
-        const byWeek = bySector.get(sector) as Map<string, number[]>
-        if (!byWeek.has(w.week)) byWeek.set(w.week, [])
-        byWeek.get(w.week)!.push(t.return)
+        for (const [sector, weight] of Object.entries(sectorWeights(t))) {
+          if (!weight) continue
+          if (!bySector.has(sector)) bySector.set(sector, new Map())
+          const byWeek = bySector.get(sector) as Map<string, [number, number][]>
+          if (!byWeek.has(w.week)) byWeek.set(w.week, [])
+          byWeek.get(w.week)!.push([t.return, weight])
+        }
       }
     }
     return [...bySector.entries()]
       .map(([sector, byWeek]) => {
         const stats: Record<string, { return: number; count: number }> = {}
-        for (const [week, returns] of byWeek) {
-          stats[week] = { return: returns.reduce((a, b) => a + b, 0) / returns.length, count: returns.length }
+        for (const [week, pairs] of byWeek) {
+          const totalWeight = pairs.reduce((s, [, w]) => s + w, 0)
+          stats[week] = {
+            return: pairs.reduce((s, [r, w]) => s + r * w, 0) / totalWeight,
+            count: totalWeight,
+          }
         }
         return { sector, byWeek: stats }
       })
@@ -515,6 +635,22 @@ export default function BacktestingView() {
           >
             Daily
           </button>
+          {view === 'weekly' && (
+            <label
+              className="sector-filter"
+              title="Restricts every group/ticker/portfolio row below to this one broad sector (a ticker with a curated multi-industry split contributes fractionally). Blocked-breakdown/Daily rows always show the full, unfiltered book."
+            >
+              Sector:{' '}
+              <select value={sectorFilter} onChange={(e) => setSectorFilter(e.target.value)}>
+                <option value="all">All</option>
+                {availableSectors.map((s) => (
+                  <option key={s} value={s}>
+                    {sectorGroupLabel(s)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
       )}
 
@@ -550,7 +686,7 @@ export default function BacktestingView() {
       )}
 
       {view === 'weekly' && !error && data && weeks.length > 0 && (
-        <>
+        <Fragment key={sectorFilter}>
           <section className="target-section">
             <h2 className="section-heading">Recommendation groups — forward 5-trading-day P&amp;L (equal weight)</h2>
             <div className="table-wrap">
@@ -678,57 +814,59 @@ export default function BacktestingView() {
                         ? compoundReturn(weeks.map((w) => allRatedLongShortByWeek[w.week]?.return))
                         : null
                     const compoundedClass = tierClass(compounded, baselineACompounded, baselineBCompounded)
-                    return [
-                      g === 'short_strong_sell' ? sectionHeaderRow('Short') : null,
-                      g === 'short_strong_sell' ? renderRestrictedRow('short_strong_sell_restricted_2', allSellByWeek, allRatedLongShortByWeek) : null,
-                      g === 'short_strong_sell' ? renderRestrictedRow('short_strong_sell_restricted_4', allSellByWeek, allRatedLongShortByWeek) : null,
-                      g === 'hold' ? (
-                        <tr key="all-sell-baseline">
-                          <td className="col-left">
-                            All sell (every symbol, held short regardless of rating)
-                            {fmtN(avgCount(weeks.map((w) => allSellByWeek[w.week])))}
+                    return (
+                      <Fragment key={g}>
+                        {g === 'short_strong_sell' && sectionHeaderRow('Short')}
+                        {g === 'short_strong_sell' && renderRestrictedRow('short_strong_sell_restricted_2', allSellByWeek, allRatedLongShortByWeek)}
+                        {g === 'short_strong_sell' && renderRestrictedRow('short_strong_sell_restricted_4', allSellByWeek, allRatedLongShortByWeek)}
+                        {g === 'hold' && (
+                          <tr>
+                            <td className="col-left">
+                              All sell (every symbol, held short regardless of rating)
+                              {fmtN(avgCount(weeks.map((w) => allSellByWeek[w.week])))}
+                            </td>
+                            <td className={`num ${signClass(compoundReturn(weeks.map((w) => allSellByWeek[w.week]?.return)))}`}>
+                              {fmtPct(compoundReturn(weeks.map((w) => allSellByWeek[w.week]?.return)))}
+                              {riskStats(weeks.map((w) => allSellByWeek[w.week]?.return))}
+                            </td>
+                            {pagedWeeks.map((w) => {
+                              const c = allSellByWeek[w.week]
+                              return (
+                                <td key={w.week} className={`num ${signClass(c?.return ?? null)}`} title={c?.count ? `${c.count} names` : undefined}>
+                                  {fmtPct(c?.return ?? null)}
+                                  {fmtCellN(c?.count)}
+                                </td>
+                              )
+                            })}
+                          </tr>
+                        )}
+                        {g === 'hold' && sectionHeaderRow('Other')}
+                        <tr>
+                          <td className={`col-left ${GROUP_CLASS[g]}`}>
+                            {GROUP_LABEL[g]}
+                            {fmtN(avgCount(weeks.map((w) => w.currentModel.groups[g])))}
                           </td>
-                          <td className={`num ${signClass(compoundReturn(weeks.map((w) => allSellByWeek[w.week]?.return)))}`}>
-                            {fmtPct(compoundReturn(weeks.map((w) => allSellByWeek[w.week]?.return)))}
-                            {riskStats(weeks.map((w) => allSellByWeek[w.week]?.return))}
+                          <td className={`num ${compoundedClass}`}>
+                            {fmtPct(compounded)}
+                            {g !== 'long_blocked' && g !== 'short_blocked' && g !== 'hold'
+                              ? riskStats(weeks.map((w) => w.currentModel.groups[g]?.return))
+                              : null}
                           </td>
                           {pagedWeeks.map((w) => {
-                            const c = allSellByWeek[w.week]
+                            const c = w.currentModel.groups[g]
+                            const baselineA = baselineAByWeek ? baselineAByWeek[w.week]?.return ?? null : null
+                            const baselineB = g === 'long_strong_buy' || g === 'short_strong_sell' ? allRatedLongShortByWeek[w.week]?.return ?? null : null
+                            const cellClass = tierClass(c?.return ?? null, baselineA, baselineB)
                             return (
-                              <td key={w.week} className={`num ${signClass(c?.return ?? null)}`} title={c?.count ? `${c.count} names` : undefined}>
+                              <td key={w.week} className={`num ${cellClass}`} title={c?.count ? `${c.count} names` : undefined}>
                                 {fmtPct(c?.return ?? null)}
                                 {fmtCellN(c?.count)}
                               </td>
                             )
                           })}
                         </tr>
-                      ) : null,
-                      g === 'hold' ? sectionHeaderRow('Other') : null,
-                      <tr key={g}>
-                        <td className={`col-left ${GROUP_CLASS[g]}`}>
-                          {GROUP_LABEL[g]}
-                          {fmtN(avgCount(weeks.map((w) => w.currentModel.groups[g])))}
-                        </td>
-                        <td className={`num ${compoundedClass}`}>
-                          {fmtPct(compounded)}
-                          {g !== 'long_blocked' && g !== 'short_blocked' && g !== 'hold'
-                            ? riskStats(weeks.map((w) => w.currentModel.groups[g]?.return))
-                            : null}
-                        </td>
-                        {pagedWeeks.map((w) => {
-                          const c = w.currentModel.groups[g]
-                          const baselineA = baselineAByWeek ? baselineAByWeek[w.week]?.return ?? null : null
-                          const baselineB = g === 'long_strong_buy' || g === 'short_strong_sell' ? allRatedLongShortByWeek[w.week]?.return ?? null : null
-                          const cellClass = tierClass(c?.return ?? null, baselineA, baselineB)
-                          return (
-                            <td key={w.week} className={`num ${cellClass}`} title={c?.count ? `${c.count} names` : undefined}>
-                              {fmtPct(c?.return ?? null)}
-                              {fmtCellN(c?.count)}
-                            </td>
-                          )
-                        })}
-                      </tr>,
-                    ]
+                      </Fragment>
+                    )
                   })}
                 </tbody>
               </table>
@@ -963,7 +1101,7 @@ export default function BacktestingView() {
               </table>
             </div>
           </section>
-        </>
+        </Fragment>
       )}
     </div>
   )
