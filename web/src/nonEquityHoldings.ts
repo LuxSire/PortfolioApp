@@ -9,7 +9,7 @@ import { useEffect, useState } from 'react'
 // The live list is data/cash.json (served at /cash.json -- hand-edit that
 // file to add or remove one, no rebuild needed). DEFAULT_CASH_TICKERS is
 // only the fallback used before the fetch resolves or if it fails.
-export const DEFAULT_CASH_TICKERS = ['IB01', 'SGOV', 'SHV'] as const
+export const DEFAULT_CASH_TICKERS = ['IB01', 'SGOV', 'SHV', 'VDST'] as const
 
 let cachedPromise: Promise<Set<string>> | null = null
 

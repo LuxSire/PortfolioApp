@@ -118,6 +118,7 @@ import datetime
 import numpy as np
 
 from modules.sector_groups import sector_weights
+from modules.scoring import is_biotech_sector, is_growth_cohort
 
 # ── constants ────────────────────────────────────────────────────────────────
 MARKET_VOL = 0.20
@@ -136,6 +137,17 @@ SECTOR_CORR = 0.65     # same-sector correlation floor (anti-concentration)
 SECTOR_NET_LIMIT = 0.05
 INDUSTRY_NET_LIMIT = 0.05        # long side
 INDUSTRY_NET_LIMIT_SHORT = 0.03  # short side
+# Growth cohort (scoring.is_growth_cohort: trailing revenueGrowth > 20% AND
+# negative current EV/EBITDA) gets the SAME net-weight treatment as a
+# sector group -- explicit instruction, 2026-12-12: unlike a real sector,
+# nothing previously capped how much of the book could pile into Growth
+# names at once (exclude_growth_cohort only gave an all-or-nothing switch,
+# not a concentration limit), even though it cuts across many different
+# sectors and so wasn't caught by SECTOR_NET_LIMIT either. Same
+# symmetric +/-5% limit as SECTOR_NET_LIMIT, not industry's asymmetric
+# split -- Growth isn't inherently riskier shorted than longed the way a
+# crowded-industry short is.
+GROWTH_NET_LIMIT = 0.05
 _NET_EPS = 1e-9
 _MAX_REPAIR_STEPS = 400
 CANDIDATE_POOL = 160   # top N pre-screened per side before the greedy pass
@@ -310,6 +322,7 @@ def _load_screener_signals():
     screen_earn: dict[str, float | None] = {}
     screen_move_z: dict[str, float | None] = {}
     screen_growth: dict[str, tuple[float | None, float | None]] = {}
+    screen_ev_ebitda: dict[str, float | None] = {}
     screen_trend: dict[str, float | None] = {}
     screen_trend_r10: dict[str, float | None] = {}
     screen_surprise: dict[str, float | None] = {}
@@ -328,6 +341,7 @@ def _load_screener_signals():
                 screen_earn[t] = _fn("earningsTimestampStart")
                 screen_move_z[t] = _fn("dailyMoveZ")
                 screen_growth[t] = (_fn("revenueGrowth"), _fn("eulerRevGrowth1y"))
+                screen_ev_ebitda[t] = _fn("enterpriseToEbitda")
                 screen_trend[t] = _fn("trend")
                 screen_trend_r10[t] = _fn("trendR10")
                 screen_surprise[t] = _fn("earningsSurpriseAvg")
@@ -383,6 +397,7 @@ def _load_screener_signals():
             "earningsSurpriseAvg": screen_surprise.get(t),
             "revenueGrowth": screen_growth.get(t, (None, None))[0],
             "eulerRevGrowth1y": screen_growth.get(t, (None, None))[1],
+            "enterpriseToEbitda": screen_ev_ebitda.get(t),
             "sent":       sent_scaled[i],
             "newsSent":   news_scaled[i],
             "instChange": inst_scaled[i],
@@ -654,11 +669,16 @@ def _local_search_max_sharpe(cov, position_returns, n_select):
 # ── net sector / industry limits ──────────────────────────────────────────────
 
 def _net_by_group(longs, shorts):
-    """({industry: net weight}, {sector group: net weight}) -- each leg 100% gross
-    equal-weight (+1/n per long, -1/m per short), the SAME definition the trading
-    robot uses. `sector` on a candidate is the industry name; get_sector_group maps
-    it to the broad sector."""
+    """({industry: net weight}, {sector group: net weight}, growth cohort net
+    weight) -- each leg 100% gross equal-weight (+1/n per long, -1/m per
+    short), the SAME definition the trading robot uses. `sector` on a
+    candidate is the industry name; get_sector_group maps it to the broad
+    sector. Growth (is_growth_cohort) is a single float, not a dict keyed
+    by name like industry/sector -- it's one cohort, not a group of many,
+    same "its own thing, not one more sector" treatment sectorRows/
+    availableSectors give it on BacktestingView.tsx."""
     ind, sec = {}, {}
+    growth = 0.0
     for leg, sgn in ((longs, 1.0), (shorts, -1.0)):
         if not leg:
             continue
@@ -672,7 +692,9 @@ def _net_by_group(longs, shorts):
             # comment on _entry_rule_overlay's sector_net.
             for grp, grp_w in sector_weights(c).items():
                 sec[grp] = sec.get(grp, 0.0) + w * grp_w
-    return ind, sec
+            if is_growth_cohort(c):
+                growth += w
+    return ind, sec, growth
 
 
 _STYLES = None
@@ -695,14 +717,20 @@ def _industry_limit(v):
 
 def _net_excess(longs, shorts):
     """Total amount by which any industry / sector group's |net weight| exceeds its
-    limit (industry's own limit is asymmetric, see _industry_limit), plus the
-    Defensive vs Growth tilt beyond STYLE_TILT_LIMIT (0 when the portfolio respects
-    every limit)."""
+    limit (industry's own limit is asymmetric, see _industry_limit), the Growth
+    cohort's own net weight beyond GROWTH_NET_LIMIT, plus the Defensive vs Growth
+    STYLE tilt beyond STYLE_TILT_LIMIT (0 when the portfolio respects every limit).
+    Growth cohort and Defensive/Growth STYLE tilt are two different things despite
+    the shared word -- cohort is scoring.is_growth_cohort (fundamentals: high
+    revenue growth, negative EV/EBITDA), style is modules.styles' own momentum/
+    valuation-driven classification; a name can be one, the other, both, or
+    neither."""
     from modules.styles import STYLE_TILT_LIMIT
-    ind, sec = _net_by_group(longs, shorts)
+    ind, sec, growth = _net_by_group(longs, shorts)
     return (
         sum(max(0.0, abs(v) - _industry_limit(v) - _NET_EPS) for v in ind.values())
         + sum(max(0.0, abs(v) - SECTOR_NET_LIMIT - _NET_EPS) for v in sec.values())
+        + max(0.0, abs(growth) - GROWTH_NET_LIMIT - _NET_EPS)
         + max(0.0, abs(_style_tilt(longs, shorts)) - STYLE_TILT_LIMIT - _NET_EPS)
     )
 
@@ -745,9 +773,11 @@ def _enforce_net_limits(longs, shorts, long_pool, short_pool):
         inn["alternates"] = []
         inn["netLimitSwap"] = True  # brought in to respect the net sector/industry limits
         swaps += 1
-    ind, sec = _net_by_group(sel["Long"], sel["Short"])
+    ind, sec, growth = _net_by_group(sel["Long"], sel["Short"])
     violations = [{"level": "industry", "name": k, "net": round(v, 4)} for k, v in ind.items() if abs(v) > _industry_limit(v) + _NET_EPS]
     violations += [{"level": "sector", "name": k, "net": round(v, 4)} for k, v in sec.items() if abs(v) > SECTOR_NET_LIMIT + _NET_EPS]
+    if abs(growth) > GROWTH_NET_LIMIT + _NET_EPS:
+        violations.append({"level": "growth", "name": "Growth cohort", "net": round(growth, 4)})
     from modules.styles import STYLE_TILT_LIMIT
     tilt = _style_tilt(sel["Long"], sel["Short"])
     if abs(tilt) > STYLE_TILT_LIMIT + _NET_EPS:
@@ -757,7 +787,7 @@ def _enforce_net_limits(longs, shorts, long_pool, short_pool):
 
 # ── main entry point ──────────────────────────────────────────────────────────
 
-def build_target_portfolio(rec_file, sim_file, exclude_groups=None):
+def build_target_portfolio(rec_file, sim_file, exclude_groups=None, exclude_growth_cohort=False):
     """Read recommendations + simulations, run the optimiser, return result dict.
 
     exclude_groups: optional iterable of broad sector-group names (see
@@ -765,6 +795,13 @@ def build_target_portfolio(rec_file, sim_file, exclude_groups=None):
     "Healthcare") to drop from BOTH candidate pools before optimising, so
     the caller can build a variant portfolio that never touches those
     sectors. None (default) keeps the full universe.
+
+    exclude_growth_cohort: when True, also drops any candidate that
+    scoring.is_growth_cohort flags (trailing revenueGrowth > 20% AND
+    negative EV/EBITDA -- the same cohort that gets scored on
+    GROWTH_WEIGHTS instead of STANDARD_WEIGHTS). This is a fundamentals-
+    driven cohort, not a sector, so it's a separate flag from
+    exclude_groups rather than another sector-group name.
 
     Returns a dict ready to be JSON-serialised with keys:
       longs, shorts, longPool, shortPool, stats, generatedAt
@@ -867,6 +904,8 @@ def build_target_portfolio(rec_file, sim_file, exclude_groups=None):
                 continue
             if exclude_groups and set(sector_weights(c)) & exclude_groups:
                 continue
+            if exclude_growth_cohort and is_growth_cohort(c):
+                continue
             if _earnings_blocks_entry(c.get("earningsTs")):
                 continue
             # Daily-move gate -- same rule as RecommendationsView.tsx's
@@ -892,6 +931,18 @@ def build_target_portfolio(rec_file, sim_file, exclude_groups=None):
             # _short_run_up_blocks, and ib_server.py's
             # _rec_short_run_up_blocks.
             if side == "Short" and _reliable_beater_blocks_entry(c.get("earningsSurpriseAvg"), c.get("earningsTs")):
+                continue
+            # Never short Biotechnology -- explicit instruction, 2026-12-12,
+            # after the backtest's ACTUAL model showed Healthcare shorts a
+            # consistent ~20pp drag vs. the rest of the short book, and the
+            # RECALCULATED model showed Biotech specifically losing -11%
+            # compounded on its own short leg -- see modules/scoring.py's
+            # own FACTOR_WEIGHTS comment. Long side untouched (Biotech
+            # stays fully scored/longable). Same gate added in
+            # RecommendationsView.tsx's biotechBlocksEntry, modules/
+            # backtest.py's _biotech_short_blocks, and ib_server.py's
+            # _rec_biotech_short_blocks.
+            if side == "Short" and is_biotech_sector(c.get("sector")):
                 continue
             # Never-short-high-growth gate REMOVED, explicit instruction
             # 2026-11-14 -- same removal as RecommendationsView.tsx's
@@ -1005,6 +1056,7 @@ def build_target_portfolio(rec_file, sim_file, exclude_groups=None):
             "sector": SECTOR_NET_LIMIT,
             "industry": INDUSTRY_NET_LIMIT,
             "industryShort": INDUSTRY_NET_LIMIT_SHORT,
+            "growth": GROWTH_NET_LIMIT,
             "swaps": limit_swaps,
             "violations": limit_violations,
         },

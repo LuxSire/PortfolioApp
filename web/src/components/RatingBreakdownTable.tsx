@@ -20,7 +20,8 @@ function tally(r: SectorRatingRow, rating: string) {
     case 'Buy':
       r.buy += 1
       break
-    case 'Hold':
+    case 'Neutral':
+    case 'Hold': // pre-rename label an archived/stale row may still carry
       r.hold += 1
       break
     case 'Sell':
@@ -143,7 +144,7 @@ export default function RatingBreakdownTable() {
                 <th className="col-left">Sector</th>
                 <th>Strong Buy</th>
                 <th>Buy</th>
-                <th>Hold</th>
+                <th>Neutral</th>
                 <th>Sell</th>
                 <th>Strong Sell</th>
                 <th>NA</th>

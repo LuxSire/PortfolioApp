@@ -645,7 +645,182 @@ def fetch_fair_values(tickers, out_file=FAIR_VALUE_FILE, max_workers=4):
     return results
 
 
+CASHFLOW_FILE = os.path.join("data", "eulerpool", "cashflow_statements.json")
+
+
+def fetch_cashflow_statements(tickers, out_file=CASHFLOW_FILE, max_workers=4):
+    """Fetch get_cashflow_statement for every ticker in `tickers`,
+    OVERWRITE out_file with {ticker: [{period, ..., capex, fcf, year}, ...]}
+    -- get_cashflow_statement already returns the full annual history
+    itself (confirmed live NOT stale the way get_balance_sheet is: AAPL/
+    MSFT/NVDA/etc. all current to the latest fiscal year), so there's
+    nothing for this project to archive across calls, same shape as
+    fetch_fair_values (full replace, no merge-with-existing). Feeds
+    modules.derive.reconcile_price_to_fcf's Eulerpool leg -- see that
+    function's own docstring for the unit-scale and sign-convention
+    notes (`capex` here comes back already negated, `fcf` is given
+    directly, both in MILLIONS of USD)."""
+    results = {}
+    errors = []
+    count = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futures = {ex.submit(get_cashflow_statement, t): t for t in tickers}
+        for fut in as_completed(futures):
+            ticker = futures[fut]
+            count += 1
+            try:
+                results[ticker] = fut.result()
+            except Exception as e:
+                errors.append((ticker, str(e)))
+            _progress_log("fetch_cashflow_statements", count, len(tickers))
+
+    os.makedirs(os.path.dirname(out_file), exist_ok=True)
+    with open(out_file, "w") as f:
+        json.dump(results, f)
+
+    print(f"fetch_cashflow_statements: wrote {out_file} ({len(tickers)} requested, "
+          f"{len(tickers) - len(errors)} succeeded, {len(errors)} failed)")
+    if errors:
+        print("  failed:", ", ".join(t for t, _ in errors[:20]), "..." if len(errors) > 20 else "")
+    return results
+
+
+INCOME_STATEMENT_FILE = os.path.join("data", "eulerpool", "income_statements.json")
+
+
+def fetch_income_statements(tickers, out_file=INCOME_STATEMENT_FILE, max_workers=4):
+    """Fetch get_income_statement for every ticker in `tickers`, OVERWRITE
+    out_file with {ticker: [{period, revenue, ebit, netIncome, ...}, ...]}
+    -- same full-replace shape as fetch_cashflow_statements, for the same
+    reason: get_income_statement's LATEST ACTUAL entry (periods ending in
+    "e" are forward estimates years out -- e.g. AAPL's own last raw entry
+    is "2031-09-30e" -- and must be filtered out by the caller) is
+    confirmed live NOT stale: AAPL's own latest actual period is
+    2026-09-30, MSFT's 2026-06-30, matching the latest fiscal year SEC
+    XBRL has on file too (AAPL's own revenue there, 478834, is exactly
+    SEC's $478.834B). Feeds modules.derive.reconcile_sec_fundamentals'
+    Eulerpool leg for profitMargins/operatingMargins -- figures are in
+    MILLIONS of USD, same scale as fetch_cashflow_statements."""
+    results = {}
+    errors = []
+    count = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futures = {ex.submit(get_income_statement, t): t for t in tickers}
+        for fut in as_completed(futures):
+            ticker = futures[fut]
+            count += 1
+            try:
+                results[ticker] = fut.result()
+            except Exception as e:
+                errors.append((ticker, str(e)))
+            _progress_log("fetch_income_statements", count, len(tickers))
+
+    os.makedirs(os.path.dirname(out_file), exist_ok=True)
+    with open(out_file, "w") as f:
+        json.dump(results, f)
+
+    print(f"fetch_income_statements: wrote {out_file} ({len(tickers)} requested, "
+          f"{len(tickers) - len(errors)} succeeded, {len(errors)} failed)")
+    if errors:
+        print("  failed:", ", ".join(t for t, _ in errors[:20]), "..." if len(errors) > 20 else "")
+    return results
+
+
+QUARTERLY_INCOME_STATEMENT_FILE = os.path.join("data", "eulerpool", "income_statements_quarterly.json")
+
+
+def fetch_income_statement_quarterly(tickers, out_file=QUARTERLY_INCOME_STATEMENT_FILE, max_workers=4):
+    """Fetch get_income_statement_quarterly for every ticker in `tickers`,
+    OVERWRITE out_file with {ticker: [{period, quarter_period, revenue,
+    diluted_eps, ...}, ...]} -- same full-replace shape and staleness
+    profile as fetch_income_statements (its own docstring's currency
+    check applies here too: AAPL's own 4 most recent actual quarters sum
+    to exactly its latest annual revenue). `quarter_period` here (e.g.
+    "2026 Q3") is NOT a reliable actual-vs-estimate marker on its own --
+    confirmed live, forward-estimate quarters carry an ordinary-looking
+    "2028 Q4" with no suffix -- `period` (e.g. "2026-09-30" vs
+    "2026-09-30e") is the one that distinguishes them, same convention
+    fetch_income_statements' own annual endpoint uses. Feeds modules.
+    derive.reconcile_trailing_eps's Eulerpool leg for trailingPE."""
+    results = {}
+    errors = []
+    count = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futures = {ex.submit(get_income_statement_quarterly, t): t for t in tickers}
+        for fut in as_completed(futures):
+            ticker = futures[fut]
+            count += 1
+            try:
+                results[ticker] = fut.result()
+            except Exception as e:
+                errors.append((ticker, str(e)))
+            _progress_log("fetch_income_statement_quarterly", count, len(tickers))
+
+    os.makedirs(os.path.dirname(out_file), exist_ok=True)
+    with open(out_file, "w") as f:
+        json.dump(results, f)
+
+    print(f"fetch_income_statement_quarterly: wrote {out_file} ({len(tickers)} requested, "
+          f"{len(tickers) - len(errors)} succeeded, {len(errors)} failed)")
+    if errors:
+        print("  failed:", ", ".join(t for t, _ in errors[:20]), "..." if len(errors) > 20 else "")
+    return results
+
+
 FORWARD_EPS_FILE = os.path.join("data", "eulerpool", "forward_eps.json")
+# Dated archive of fwdEps0y/fwdEps1y, {ticker: [{"date": "YYYY-MM-DD",
+# "fwdEps0y": ..., "fwdEps1y": ...}, ...]} ascending by date, one entry per
+# calendar day -- unlike FORWARD_EPS_FILE itself (overwritten fresh every
+# call, no history), this file exists SPECIFICALLY to give
+# modules.derive.reconcile_eulerpool_eps_revision something to diff
+# against ~EULER_EPS_REVISION_LOOKBACK_DAYS later, the same role
+# yfinance's own "30daysAgo" field plays for epsRevision0y/1y (see
+# modules.derive.eps_revision) -- Eulerpool's get_estimates/
+# get_forward_estimates has no such built-in prior-snapshot field, only
+# today's consensus, so this project has to build that history itself.
+# Appended to (not overwritten) by archive_forward_eps_snapshot below,
+# called from fetch_forward_eps itself so every caller (download_eulerpool,
+# download_eulerpool_eps) archives automatically with no extra wiring.
+# Pruned to FORWARD_EPS_HISTORY_MAX_AGE_DAYS per ticker on every write to
+# keep the file bounded -- comfortably longer than the lookback window
+# needs, so a few missed days (a skipped run) still leave a usable
+# baseline entry.
+FORWARD_EPS_HISTORY_FILE = os.path.join("data", "eulerpool", "forward_eps_history.json")
+FORWARD_EPS_HISTORY_MAX_AGE_DAYS = 60
+
+
+def archive_forward_eps_snapshot(results, out_file=FORWARD_EPS_HISTORY_FILE, today=None):
+    """Appends today's {fwdEps0y, fwdEps1y} for every ticker in `results`
+    (fetch_forward_eps's own return value) to out_file's per-ticker list,
+    replacing today's entry if this is a second run today rather than
+    duplicating it, then drops anything older than
+    FORWARD_EPS_HISTORY_MAX_AGE_DAYS. Tickers with both values missing
+    aren't archived -- nothing to diff later either way."""
+    today = (today or date.today()).isoformat()
+    try:
+        with open(out_file) as f:
+            history = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        history = {}
+
+    cutoff = date.fromisoformat(today)
+    for ticker, row in results.items():
+        fwd0y, fwd1y = row.get("fwdEps0y"), row.get("fwdEps1y")
+        if fwd0y is None and fwd1y is None:
+            continue
+        entries = [e for e in history.get(ticker, []) if e.get("date") != today]
+        entries.append({"date": today, "fwdEps0y": fwd0y, "fwdEps1y": fwd1y})
+        entries = [
+            e for e in entries
+            if (cutoff - date.fromisoformat(e["date"])).days <= FORWARD_EPS_HISTORY_MAX_AGE_DAYS
+        ]
+        entries.sort(key=lambda e: e["date"])
+        history[ticker] = entries
+
+    os.makedirs(os.path.dirname(out_file), exist_ok=True)
+    with open(out_file, "w") as f:
+        json.dump(history, f)
+    return history
 
 
 def fetch_forward_eps(tickers, out_file=FORWARD_EPS_FILE, max_workers=4):
@@ -699,6 +874,7 @@ def fetch_forward_eps(tickers, out_file=FORWARD_EPS_FILE, max_workers=4):
           f"{len(results)} with at least one value, {len(errors)} failed)")
     if errors:
         print("  failed:", ", ".join(t for t, _ in errors[:20]), "..." if len(errors) > 20 else "")
+    archive_forward_eps_snapshot(results)
     return results
 
 

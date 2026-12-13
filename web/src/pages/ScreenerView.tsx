@@ -958,7 +958,7 @@ export default function ScreenerView() {
   // non-positive-forwardPE ticker gets it explicitly rather than a blank.
   const ratingCounts: [string, number][] = useMemo(() => {
     if (!rows) return []
-    const order = ['Strong Buy', 'Buy', 'Hold', 'Sell', 'Strong Sell', 'NA']
+    const order = ['Strong Buy', 'Buy', 'Neutral', 'Sell', 'Strong Sell', 'NA']
     const counts = new Map<string, number>()
     for (const r of rows) {
       const key = r.rating || 'NA'

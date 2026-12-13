@@ -22,6 +22,10 @@ export const COMPARE_SERIES = [
   { key: 'portfolio', label: 'Backtest 10%', color: '#e08a1e' },
   { key: 'portfolioRestricted4', label: 'Backtest 5%', color: '#2f9e6e' },
   { key: 'portfolioRestricted2', label: 'Backtest 2.5%', color: '#b5476b' },
+  // Long Strong Buy book only, SPY short against it instead of the Strong
+  // Sell book (explicit instruction) -- modules.backtest's own
+  // portfolioLongShortSPY series.
+  { key: 'portfolioLongShortSPY', label: 'Backtest · Long SB − Short SPY', color: '#6a4fd1' },
 ] as const
 
 // Daily return by date for a backtest series, stitched across the weekly windows (a
@@ -63,7 +67,13 @@ const fmtDate = (iso: string) => new Date(iso + 'T00:00:00').toLocaleDateString(
 // backtests. Needs MIN_SHARPE_DAYS observations; before that a Sharpe is just noise.
 const TRADING_DAYS = 252
 const MIN_SHARPE_DAYS = 5
-const RISK_FREE: Record<string, number> = { live: 0.035, portfolio: 0, portfolioRestricted4: 0, portfolioRestricted2: 0 }
+const RISK_FREE: Record<string, number> = {
+  live: 0.035,
+  portfolio: 0,
+  portfolioRestricted4: 0,
+  portfolioRestricted2: 0,
+  portfolioLongShortSPY: 0,
+}
 
 function cumulativeSharpe(returnsByRow: (number | null)[], riskFreeAnnual: number): (number | null)[] {
   const excess: number[] = []

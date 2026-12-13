@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import MathsVariablesTable from '../components/MathsVariablesTable'
+import FactorsPanel from '../components/FactorsPanel'
 
 // The Maths tab -- a static walkthrough of modules/simulations.py's own
 // EPS-driven Monte Carlo methodology, explaining exactly what produces
@@ -118,7 +119,7 @@ function BlockView({ block }: { block: Block }) {
 export default function MathsView() {
   const [doc, setDoc] = useState<MathsDoc | null>(null)
   const [error, setError] = useState(false)
-  const [tab, setTab] = useState<'formulas' | 'variables'>('formulas')
+  const [tab, setTab] = useState<'formulas' | 'variables' | 'factors'>('formulas')
 
   useEffect(() => {
     fetch('/maths.json')
@@ -151,9 +152,16 @@ export default function MathsView() {
         >
           Data variables
         </button>
+        <button
+          type="button"
+          className={`recommendation-tab-btn${tab === 'factors' ? ' active' : ''}`}
+          onClick={() => setTab('factors')}
+        >
+          Factors
+        </button>
       </div>
 
-      {tab === 'formulas' && (
+      {(tab === 'formulas' || tab === 'factors') && (
         <div className="maths-legend">
           <span>Colour code:</span>
           <span className="maths-raw">yellow = raw downloaded data</span>
@@ -163,6 +171,7 @@ export default function MathsView() {
       )}
 
       {tab === 'variables' && <MathsVariablesTable />}
+      {tab === 'factors' && <FactorsPanel />}
       {tab === 'formulas' && error && <div className="asset-card">Couldn't load maths.json.</div>}
       {tab === 'formulas' && !error && !doc && <div className="asset-card">Loading…</div>}
 

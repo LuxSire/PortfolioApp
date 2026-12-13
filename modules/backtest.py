@@ -98,12 +98,15 @@ from datetime import date, datetime, timedelta, timezone
 
 from modules import derive
 from modules.scoring import (
+    BIOTECH_WEIGHTS,
     FACTOR_WEIGHTS,
     FINANCIALS_WEIGHTS,
     GROWTH_WEIGHTS,
     STANDARD_WEIGHTS,
     UTILITIES_WEIGHTS,
     compute_factor_ranks,
+    consensus_score_from_events,
+    is_biotech_sector,
     is_financials_sector,
     is_growth_cohort,
     is_utilities_sector,
@@ -256,6 +259,20 @@ def _short_run_up_blocks(row):
     return False
 
 
+def _biotech_short_blocks(row):
+    """Never short Biotechnology -- explicit instruction, 2026-12-12, after
+    this backtest's ACTUAL (live-rating) model showed Healthcare shorts a
+    consistent ~20pp drag vs. the rest of the short book, and the
+    RECALCULATED (today's-weights) model showed Biotech specifically
+    losing -11% compounded on its own short leg -- see FACTOR_WEIGHTS' own
+    comment. Long side is untouched (Biotech stays fully scored/longable,
+    see is_biotech_sector/BIOTECH_WEIGHTS); this only blocks a NEW short.
+    Same gate added in RecommendationsView.tsx's biotechBlocksEntry and
+    ib_server.py's _rec_biotech_short_blocks/modules/portfolio_optimizer.py's
+    own copy."""
+    return is_biotech_sector(row.get("sector"))
+
+
 _HISTORY_RE = re.compile(r"sorted_screen[ _](\d{4})(\d{2})(\d{2})\.csv$")
 
 
@@ -335,7 +352,11 @@ def _short_gate_reasons(row, entry_cutoff, exit_cutoff):
     blocked when the Monte Carlo simulation says the price should RISE
     (simReturn > 0). Same forward-only caveat as _long_gate_reasons' own
     sim_return paragraph -- fails open for any week archived before
-    simReturn started being written to sorted_screen <date>.csv."""
+    simReturn started being written to sorted_screen <date>.csv.
+
+    biotech: never short Biotechnology (see _biotech_short_blocks' own
+    comment) -- added 2026-12-12, the one gate here that's sector-based
+    rather than factor-based."""
     # sim_return/growth gates removed from this backtest experimentally,
     # 2026-11-04 (explicit instruction) -- both showed a positive forward
     # return on the blocked population (sim_return: wrong-direction MC
@@ -354,6 +375,8 @@ def _short_gate_reasons(row, entry_cutoff, exit_cutoff):
         reasons.append("earnings")
     if _low_vol_blocks(row):
         reasons.append("low_vol")
+    if _biotech_short_blocks(row):
+        reasons.append("biotech")
     return reasons
 
 
@@ -377,7 +400,7 @@ def _group_for(rating, row, entry_cutoff, exit_cutoff):
         if reasons:
             return "short_blocked", reasons
         return ("short_strong_sell" if rating == "Strong Sell" else "short_sell"), []
-    if rating == "Hold":
+    if rating in ("Hold", "Neutral"):  # "Hold" is the pre-rename label an archived week may still carry
         return "hold", []  # no gates -- see module docstring's "hold" line
     return None, []
 
@@ -735,6 +758,7 @@ def _summarize(records):
                 "blockedBy": r["blockedBy"],
                 "sector": r.get("sector"),
                 "sectors": r.get("sectors"),
+                "isGrowthCohort": r.get("isGrowthCohort", False),
                 "return": round(r["pnl"], 6),
                 "pct": r["pct"],
             }
@@ -1004,7 +1028,11 @@ def _position_pnl(path, sigma, sign, bars=None, intraday=None):
 # industry weight of the week-start portfolio (each leg 100% equal-weight)
 # must not exceed +/-ENTRY_SECTOR_NET_LIMIT against the side; industry is
 # ASYMMETRIC, +/-ENTRY_INDUSTRY_NET_LIMIT on the long side, +/-ENTRY_INDUSTRY_NET_LIMIT_SHORT
-# (tighter) on the short side (mirrors ib_server.py); the trigger / stability / fill
+# (tighter) on the short side (mirrors ib_server.py); Growth cohort
+# (is_growth_cohort) gets the same symmetric +/-ENTRY_GROWTH_NET_LIMIT
+# treatment as sector, checked only for a candidate that's ITSELF in the
+# cohort (added 2026-12-12, modules/portfolio_optimizer.py's own
+# GROWTH_NET_LIMIT); the trigger / stability / fill
 # logic runs on HOURLY bars (see _intraday_fill: a Strong Buy needs the price between
 # ENTRY_TRIGGER_SD_MIN and ENTRY_TRIGGER_SD_MAX sigma BELOW the previous close at an
 # hourly close, stable vs the previous hour, and fills at that bar's own close; a
@@ -1022,6 +1050,14 @@ ENTRY_BETA_BAND = 0.25  # mirrors ib_server.py
 ENTRY_SECTOR_NET_LIMIT = 0.05
 ENTRY_INDUSTRY_NET_LIMIT = 0.05
 ENTRY_INDUSTRY_NET_LIMIT_SHORT = 0.03
+# Growth cohort (is_growth_cohort) gets the SAME net-weight treatment as a
+# sector group here too -- explicit instruction, 2026-12-12, same move as
+# modules/portfolio_optimizer.py's own GROWTH_NET_LIMIT (see its comment):
+# nothing previously capped how much of the week-start portfolio could be
+# Growth names before letting a new entry in, even though Growth cuts
+# across sectors and so wasn't caught by ENTRY_SECTOR_NET_LIMIT either.
+# Symmetric, like ENTRY_SECTOR_NET_LIMIT, not industry's asymmetric split.
+ENTRY_GROWTH_NET_LIMIT = 0.05
 ENTRY_SIZE_PCT = 0.02
 ENTRY_TRIGGER_GATES = {"daily_move"}  # reasons the entry rule overrides (replaced by the live move test)
 # Entry trigger band (explicit instruction, 2026-10-15), mirrors ib_server.py's
@@ -1107,6 +1143,7 @@ def _entry_rule_overlay(current_records, rows_by_ticker, paths, ohlc, sigmas, in
     style_tilt = leg_tilt([r["ticker"] for r in longs], [r["ticker"] for r in shorts], styles)
     themes = _load_ticker_themes()
     sector_net, industry_net, theme_net = {}, {}, {}
+    growth_net = 0.0
     for leg, sgn in ((longs, 1.0), (shorts, -1.0)):
         for r in leg:
             row = rows_by_ticker.get(r["ticker"], {})
@@ -1123,6 +1160,8 @@ def _entry_rule_overlay(current_records, rows_by_ticker, paths, ohlc, sigmas, in
             # this doesn't change total gross exposure.
             for sg, sw in sector_weights(row).items():
                 sector_net[sg] = sector_net.get(sg, 0.0) + w * sw
+            if is_growth_cohort(row):
+                growth_net += w
 
     trades = []
     for r in current_records:
@@ -1151,6 +1190,11 @@ def _entry_rule_overlay(current_records, rows_by_ticker, paths, ohlc, sigmas, in
             continue
         if not is_long and (sec_w < -ENTRY_SECTOR_NET_LIMIT or ind_w < -ENTRY_INDUSTRY_NET_LIMIT_SHORT):
             continue
+        if is_growth_cohort(row):
+            if is_long and growth_net > ENTRY_GROWTH_NET_LIMIT:
+                continue
+            if not is_long and growth_net < -ENTRY_GROWTH_NET_LIMIT:
+                continue
         th_w = [theme_net.get(th, 0.0) for th in themes.get(r["ticker"], [])]
         if (is_long and any(w > ENTRY_THEME_NET_LIMIT for w in th_w)) or (not is_long and any(w < -ENTRY_THEME_NET_LIMIT for w in th_w)):
             continue
@@ -1227,6 +1271,88 @@ def _add_entry_overlay_to_daily(daily, overlay, key="portfolio"):
     daily["series"][key] = out
 
 
+_BENCHMARK_SHORT_TICKER = "SPY"
+
+
+def _benchmark_short_increments(path, dates):
+    """Daily P&L increments for a passive SHORT position in `path` (the
+    benchmark's own close path, same shape as a ticker's trimmed window --
+    see _window_series), aligned to `dates` (the week's already-widened
+    business-day axis, see _daily_series). A date with no bar (the
+    benchmark's own path doesn't cover it, or it's a holiday already
+    zero-filled upstream) carries the last known cumulative value forward,
+    same convention as _daily_series' own cum_at, so this leg lines up
+    with the other legs without reopening a holiday gap. None when there's
+    no usable path (e.g. the benchmark's own price history doesn't reach
+    back this far)."""
+    if not path or len(path) < 2:
+        return None
+    baseline = path[0][1]
+    if not baseline:
+        return None
+    by_date = {d: c for d, c in path[1:]}
+    increments = {}
+    prev_cum = 0.0
+    for d in dates:
+        close = by_date.get(d)
+        cum = -(close / baseline - 1.0) if close is not None else prev_cum
+        increments[d] = cum - prev_cum
+        prev_cum = cum
+    return increments
+
+
+def _apply_long_short_spy(target, closes, entry_cutoff, exit_cutoff):
+    """Adds the `portfolioLongShortSPY` daily series + its weekly {return,
+    count} to `target` (either the actual-rating `result` or its
+    `currentModel` counterfactual -- both the Weekly tab's accessors and
+    BacktestDailyTable read off currentModel specifically, so this is
+    called for both, same as the entry-rule overlay just below). No-op
+    if `target` has no daily series yet (e.g. no price coverage this
+    week) or the benchmark has no usable path."""
+    if not target.get("daily"):
+        return
+    spy_path = _window_series(closes.get(_BENCHMARK_SHORT_TICKER), entry_cutoff, exit_cutoff)
+    spy_trimmed = spy_path[: HOLDING_TRADING_DAYS + 1] if spy_path else None
+    spy_increments = _benchmark_short_increments(spy_trimmed, target["daily"]["dates"])
+    _add_long_short_benchmark_to_daily(target["daily"], "long_strong_buy", spy_increments, "portfolioLongShortSPY")
+    # Weekly tab's own return for this portfolio: compounding the daily
+    # series just built reproduces the week's return exactly, same
+    # convention as the entry-rule overlay below (see that loop's own
+    # comment) -- not a second, independent calculation.
+    series = target["daily"]["series"].get("portfolioLongShortSPY")
+    if series:
+        total = 1.0
+        for x in series:
+            total *= 1.0 + x
+        target["portfolioLongShortSPY"] = {
+            "return": round(total - 1.0, 6),
+            "count": target["groups"]["long_strong_buy"]["count"],
+        }
+
+
+def _add_long_short_benchmark_to_daily(daily, long_key, benchmark_increments, out_key):
+    """New series `out_key` = `long_key`'s own leg (equal-weight 100%) plus
+    a 100% SHORT position in the benchmark (`benchmark_increments`, from
+    _benchmark_short_increments) -- "go long the stock-picked book, short
+    the index" (explicit instruction, 2026-12-03), same equal-weight/
+    leg-balanced convention as portfolio's own long+short combination.
+    `daily` = this week's {"dates", "series"} (mutated)."""
+    base = daily["series"].get(long_key)
+    if not base or benchmark_increments is None:
+        return
+    increments, cum = [], 0.0
+    for r in base:  # recover the additive increments from the rebased returns
+        d = r * (1.0 + cum)
+        increments.append(d)
+        cum += d
+    out, cum = [], 0.0
+    for date_, d in zip(daily["dates"], increments):
+        d += benchmark_increments.get(date_, 0.0)
+        out.append(round(d / (1.0 + cum), 6))
+        cum += d
+    daily["series"][out_key] = out
+
+
 _REIT_FFO_FILE = os.path.join("data", "eulerpool", "reit_ffo.json")
 _FFO_FILING_LAG_DAYS = 90  # an annual report is assumed public this long after its fiscal year end
 _MIN_PRICE = 8  # main.MIN_PRICE (not imported: main imports this module)
@@ -1239,6 +1365,36 @@ def _apply_reit_ffo_asof(rows, as_of):
     cutoff = (as_of - timedelta(days=_FFO_FILING_LAG_DAYS)).isoformat()
     hist = {t: [h for h in v if h["period"] <= cutoff] for t, v in _reit_ffo_cache["ffo"].items()}
     derive.reconcile_reit_ffo({r["ticker"]: r for r in rows if r.get("ticker")}, hist, only_existing=True)
+
+
+_XBRL_FACTS_FILE = os.path.join("data", "sec", "xbrl", "company_facts.json")
+# Same assumption _FFO_FILING_LAG_DAYS already makes for REIT FFO -- company_facts.json's
+# own _annual_facts (modules.sec_edgar) only keeps {end, val, fy} per point, discarding the
+# real `filed` date, so there's no exact filing date to truncate on here either. A 10-K is
+# assumed public this long after its own fiscal year end.
+_XBRL_FILING_LAG_DAYS = 90
+_xbrl_cache = {}
+
+
+def _apply_sec_fundamentals_asof(rows, as_of):
+    """roe/roa/priceToBook's SEC-XBRL blend leg (derive.reconcile_sec_fundamentals),
+    using only the fiscal years that were public by this week -- same no-lookahead
+    shape as _apply_reit_ffo_asof right above. roa/priceToBook themselves don't exist
+    at all in any archived week's own CSV (brand new, added 2026-12-06) -- the yfinance
+    half of the blend starts out missing for every week older than today, so this only
+    has an effect, for those two, from the day they were actually added forward; roe's
+    own yfinance leg DOES exist in every archived week, so this is the one of the three
+    that genuinely changes for already-backtested history."""
+    if "facts" not in _xbrl_cache:
+        _xbrl_cache["facts"] = _load_json_or_empty(_XBRL_FACTS_FILE)
+    cutoff = (as_of - timedelta(days=_XBRL_FILING_LAG_DAYS)).isoformat()
+    trunc = {
+        ticker: {series: [p for p in points if (p.get("end") or "") <= cutoff] for series, points in entry.items()}
+        for ticker, entry in _xbrl_cache["facts"].items()
+    }
+    derive.reconcile_sec_fundamentals({r["ticker"]: r for r in rows if r.get("ticker")}, trunc)
+
+
 
 
 def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=None, prev_holdings=None):
@@ -1296,6 +1452,8 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
     # Equity REITs on FFO per share (derive.reconcile_reit_ffo), using only the fiscal years
     # that were public by this week -- the snapshots themselves still carry GAAP EPS.
     _apply_reit_ffo_asof(rows, screen_date)
+    # roe/roa/priceToBook's SEC-XBRL blend leg, same no-lookahead treatment.
+    _apply_sec_fundamentals_asof(rows, screen_date)
 
     if daily_history is not None and hourly_history is not None:
         _recompute_momentum_asof(rows, week_iso, daily_history, hourly_history)
@@ -1396,6 +1554,15 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
                 "blockedBy": reasons,
                 "sector": row.get("sector") or None,
                 "sectors": row.get("sectors"),
+                # Growth cohort (is_growth_cohort: revenueGrowth > 20% AND
+                # negative current EV/EBITDA) cuts ACROSS the broad sector
+                # groups above -- a ticker can be e.g. Technology AND
+                # Growth at once -- so this is a separate flag, not a
+                # replacement for sector/sectors, and the By-sector
+                # breakdown adds it as its own extra row rather than
+                # folding it into one bucket (explicit instruction,
+                # 2026-12-12).
+                "isGrowthCohort": is_growth_cohort(row),
                 "pnl": cum[-1],
                 # cumByDate is keyed off path[1:] only (not path[0], the
                 # baseline bar) -- for a fresh entry, path[1] is Monday's own
@@ -1430,7 +1597,9 @@ def _build_week(week_iso, csv_path, closes, daily_history=None, hourly_history=N
         "exitDate": max((p[-1][0] for p in paths.values()), default=None),
     }
     result.update(_summarize(actual_records))
+    _apply_long_short_spy(result, closes, entry_cutoff, exit_cutoff)
     result["currentModel"] = _summarize(current_records)
+    _apply_long_short_spy(result["currentModel"], closes, entry_cutoff, exit_cutoff)
     by_ticker = {r["ticker"]: r for r in rows if r.get("ticker")}
     for key, cut, field in (("portfolio", None, "entryRule"), ("portfolioRestricted4", RESTRICTED_PCT_4, "entryRuleRestricted4"),
                             ("portfolioRestricted2", RESTRICTED_PCT_2, "entryRuleRestricted2")):
@@ -1482,12 +1651,14 @@ def _scoring_model(row):
         return "Financials"
     if is_utilities_sector(sector):
         return "Utilities"
+    if is_biotech_sector(sector):
+        return "Biotech"
     if is_growth_cohort(row):
         return "Growth"
     return "Standard"
 
 
-def _week_factor_ranks(week_iso, csv_path, daily_history):
+def _week_factor_ranks(week_iso, csv_path, daily_history, yf_grade_events=None):
     """{factor_key: {ticker: rank}} for every scored ticker in this one
     archived week -- shared reconstruction used by both factor_rank_ic
     (paired against forward return) and factor_rank_correlation (paired
@@ -1503,11 +1674,30 @@ def _week_factor_ranks(week_iso, csv_path, daily_history):
     this factor was added, so it's recomputed here from daily_history
     truncated to <= week_iso (same no-lookahead technique
     _recompute_momentum_asof uses), the only way it can be checked
-    against weeks that predate it at all."""
+    against weeks that predate it at all.
+
+    analyst_yf is a SECOND such exception (2026-12-13): unlike Eulerpool's
+    own grade history (only ever fetched as a present-day snapshot, so a
+    past week's analystConsensus column is the only record of what it
+    looked like back then), yfinance's own upgrades_downgrades carries
+    REAL per-event dates going back years -- the same raw history fetched
+    today already covers every past backtest week. So rather than reading
+    the archived analystConsensusYf column (which doesn't exist before
+    the week this factor was added, same gap as every other newly-added
+    archived field), this factor is recomputed AS OF week_iso whenever
+    `yf_grade_events` is passed in: each ticker's events are first
+    truncated to date <= week_iso (no-lookahead -- a grade issued after
+    this week isn't known yet) before scoring.consensus_score_from_events
+    is called with today=week_iso's own cutoff, giving a real factor_rank
+    for every archived week this history already reaches back to, not
+    just weeks going forward. Falls back to the archived column when
+    `yf_grade_events` isn't supplied (callers that don't have the raw
+    statements file handy)."""
     screen_date = date.fromisoformat(week_iso)
     with open(csv_path, newline="") as f:
         rows = list(csv.DictReader(f))
     _apply_reit_ffo_asof(rows, screen_date)
+    _apply_sec_fundamentals_asof(rows, screen_date)
     daily_trunc = {t: [b for b in bars if (b.get("date") or "")[:10] <= week_iso] for t, bars in daily_history.items()}
     derive.reconcile_sector_relative_strength({r["ticker"]: r for r in rows if r.get("ticker")}, daily_trunc)
 
@@ -1553,20 +1743,32 @@ def _week_factor_ranks(week_iso, csv_path, daily_history):
         for t, r in scorable
     }
 
+    if yf_grade_events:
+        truncated = {
+            t: [e for e in (events or []) if (e.get("date") or "") <= week_iso]
+            for t, events in yf_grade_events.items()
+        }
+        consensus_scores_yf = consensus_score_from_events(truncated, today=screen_date)
+    else:
+        consensus_scores_yf = _scores("analystConsensusYf")
+
     ranks_by_factor = compute_factor_ranks(
         scorable,
         consensus_scores=_scores("analystConsensus"),
+        consensus_scores_yf=consensus_scores_yf,
         sentiment_scores=_scores("sentimentScore"),
         institutional_scores=_scores("institutionalScore"),
         fair_value_scores=_scores("fairValueUpside"),
         guidance_scores=_scores("guidanceDirection", cast=lambda v: v),
         short_interest_scores=short_interest_scores,
+        option_scores=_scores("optionScore"),
     )
     return ranks_by_factor, scorable
 
 
 def _week_factor_observations(
-    week_iso, csv_path, closes, daily_history, hold_days=None, exit_window_days=12, require_full_hold=False
+    week_iso, csv_path, closes, daily_history, hold_days=None, exit_window_days=12, require_full_hold=False,
+    yf_grade_events=None,
 ):
     """[(factor_rank_0_to_1, forward_return, model), ...] for every (scored
     ticker, factor) pair in this one week's archived snapshot, reusing the
@@ -1595,7 +1797,7 @@ def _week_factor_observations(
     screen_date = date.fromisoformat(week_iso)
     entry_cutoff = week_iso
     exit_cutoff = (screen_date + timedelta(days=exit_window_days)).isoformat()
-    ranks_by_factor, scorable = _week_factor_ranks(week_iso, csv_path, daily_history)
+    ranks_by_factor, scorable = _week_factor_ranks(week_iso, csv_path, daily_history, yf_grade_events)
     if not scorable:
         return []
     min_len = (hold_days + 1) if require_full_hold else 2
@@ -1688,29 +1890,39 @@ FACTOR_IC_MIN_OBS = 20  # below this, one factor's IC is too noisy on this sampl
 # digit-ticker week, just not this whole model.
 
 
-SCORING_MODELS = ("Standard", "Financials", "Utilities", "Growth")
+SCORING_MODELS = ("Standard", "Financials", "Utilities", "Growth", "Biotech")
 
 
-FACTOR_IC_MIN_WEEKS = 3  # below this many weeks, a t-stat on the per-week IC values is meaningless
+FACTOR_IC_MIN_WEEKS = 1  # below this many weeks, even the mean IC itself is hidden
+# A t-stat needs >=2 weeks (stdev of one value is undefined) -- lowered
+# from 3, explicit instruction 2026-12-12, so a brand-new factor (e.g.
+# optionScore, archived for the first time this week) shows its single-
+# week IC right away instead of waiting for 3 weeks to accumulate. The
+# mean IC at n=1 is real (just one week's worth, noisy, no significance
+# test yet) rather than withheld entirely.
+FACTOR_IC_T_STAT_MIN_WEEKS = 2
 
 
 def _ic_entry(label, weekly_ics):
     """{"label", "ic", "t", "n"} for one factor's (or factor/model's) list
     of PER-WEEK tail-weighted IC values -- mean and a one-sample t-test on
-    that list (n = weeks, not tickers), None in both if there are fewer
-    than FACTOR_IC_MIN_WEEKS weeks with enough observations that week to
-    even compute one."""
+    that list (n = weeks, not tickers). ic is None below
+    FACTOR_IC_MIN_WEEKS weeks with enough observations that week to even
+    compute one; t stays None below FACTOR_IC_T_STAT_MIN_WEEKS (a stdev,
+    and so a t-stat, needs at least 2 data points)."""
     n = len(weekly_ics)
     if n < FACTOR_IC_MIN_WEEKS:
         return {"label": label, "ic": None, "t": None, "n": n}
     mean = statistics.mean(weekly_ics)
-    sd = statistics.stdev(weekly_ics)
-    se = sd / math.sqrt(n) if sd else None
-    t = (mean / se) if se else None
+    t = None
+    if n >= FACTOR_IC_T_STAT_MIN_WEEKS:
+        sd = statistics.stdev(weekly_ics)
+        se = sd / math.sqrt(n) if sd else None
+        t = (mean / se) if se else None
     return {"label": label, "ic": round(mean, 4), "t": round(t, 2) if t is not None else None, "n": n}
 
 
-def factor_rank_ic(history_dir, closes, daily_history):
+def factor_rank_ic(history_dir, closes, daily_history, yf_grade_events=None):
     """{factor_key: {"label", "ic", "t", "n", "byModel": {model: {"ic",
     "t", "n"}}}} -- per-factor IC at the backtest's own 5-trading-day
     hold, using a WEIGHTED Spearman rank correlation (_weighted_spearman)
@@ -1773,7 +1985,7 @@ def factor_rank_ic(history_dir, closes, daily_history):
     for week_iso, path in _history_files(history_dir):
         obs_by_factor = {}
         obs_by_factor_model = {}
-        for factor, rank, forward_return, model in _week_factor_observations(week_iso, path, closes, daily_history):
+        for factor, rank, forward_return, model in _week_factor_observations(week_iso, path, closes, daily_history, yf_grade_events=yf_grade_events):
             obs_by_factor.setdefault(factor, []).append((rank, forward_return))
             obs_by_factor_model.setdefault(factor, {}).setdefault(model, []).append((rank, forward_return))
 
@@ -1808,11 +2020,13 @@ _MODEL_WEIGHTS = {
     "Financials": FINANCIALS_WEIGHTS,
     "Utilities": UTILITIES_WEIGHTS,
     "Growth": GROWTH_WEIGHTS,
+    "Biotech": BIOTECH_WEIGHTS,
 }
 
 
 def _week_composite_observations(
-    week_iso, csv_path, closes, daily_history, hold_days=None, exit_window_days=12, require_full_hold=False
+    week_iso, csv_path, closes, daily_history, hold_days=None, exit_window_days=12, require_full_hold=False,
+    yf_grade_events=None,
 ):
     """[(composite_score, forward_return, model), ...] for every scored
     ticker in this one archived week -- same price path/forward-return
@@ -1837,7 +2051,7 @@ def _week_composite_observations(
     screen_date = date.fromisoformat(week_iso)
     entry_cutoff = week_iso
     exit_cutoff = (screen_date + timedelta(days=exit_window_days)).isoformat()
-    ranks_by_factor, scorable = _week_factor_ranks(week_iso, csv_path, daily_history)
+    ranks_by_factor, scorable = _week_factor_ranks(week_iso, csv_path, daily_history, yf_grade_events)
     if not scorable:
         return []
     min_len = (hold_days + 1) if require_full_hold else 2
@@ -1868,7 +2082,7 @@ def _week_composite_observations(
     return out
 
 
-def composite_score_ic(history_dir, closes, daily_history):
+def composite_score_ic(history_dir, closes, daily_history, yf_grade_events=None):
     """{"ic", "t", "n", "byModel": {model: {"ic", "t", "n"}}} -- the IC of
     the backtest's own COMBINED ranking (score_rows' weighted sum of a
     week's factor ranks, same weight column a ticker's sector/cohort
@@ -1896,7 +2110,7 @@ def composite_score_ic(history_dir, closes, daily_history):
     weekly_ic = []
     weekly_ic_by_model = {}
     for week_iso, path in _history_files(history_dir):
-        obs = _week_composite_observations(week_iso, path, closes, daily_history)
+        obs = _week_composite_observations(week_iso, path, closes, daily_history, yf_grade_events=yf_grade_events)
         by_model = {}
         for composite, forward_return, model in obs:
             by_model.setdefault(model, []).append((composite, forward_return))
@@ -1926,7 +2140,7 @@ MONTHLY_EXIT_WINDOW_DAYS = 40  # calendar days wide enough to contain 21 trading
 FACTOR_IC_MONTHLY_MIN_WEEKS = 3  # below this many weeks, a t-stat is meaningless
 
 
-def factor_rank_ic_monthly(history_dir, closes, daily_history):
+def factor_rank_ic_monthly(history_dir, closes, daily_history, yf_grade_events=None):
     """{factor_key: {"label", "ic", "t", "n"}} -- per-factor IC at a
     ~1-month (MONTHLY_HOLD_TRADING_DAYS) forward hold instead of the
     backtest's own 5-trading-day one. Same within-week-averaged + t-test
@@ -1960,7 +2174,7 @@ def factor_rank_ic_monthly(history_dir, closes, daily_history):
         screen_date = date.fromisoformat(week_iso)
         entry_cutoff = week_iso
         exit_cutoff = (screen_date + timedelta(days=MONTHLY_EXIT_WINDOW_DAYS)).isoformat()
-        ranks_by_factor, scorable = _week_factor_ranks(week_iso, path, daily_history)
+        ranks_by_factor, scorable = _week_factor_ranks(week_iso, path, daily_history, yf_grade_events)
         if not scorable:
             continue
         forward_return_by_ticker = {}
@@ -2001,7 +2215,7 @@ def factor_rank_ic_monthly(history_dir, closes, daily_history):
     return result
 
 
-def composite_score_ic_monthly(history_dir, closes, daily_history):
+def composite_score_ic_monthly(history_dir, closes, daily_history, yf_grade_events=None):
     """{"ic", "t", "n", "byModel": {model: {"ic", "t", "n"}}} -- the same
     composite-score IC as composite_score_ic, but at a ~1-month forward
     hold instead of 1 week, via factor_rank_ic_monthly's own within-week-
@@ -2024,6 +2238,7 @@ def composite_score_ic_monthly(history_dir, closes, daily_history):
             hold_days=MONTHLY_HOLD_TRADING_DAYS,
             exit_window_days=MONTHLY_EXIT_WINDOW_DAYS,
             require_full_hold=True,
+            yf_grade_events=yf_grade_events,
         )
         if len(obs) < FACTOR_IC_MIN_OBS:
             continue
@@ -2056,7 +2271,7 @@ def composite_score_ic_monthly(history_dir, closes, daily_history):
     return result
 
 
-def factor_rank_correlation(history_dir, daily_history):
+def factor_rank_correlation(history_dir, daily_history, yf_grade_events=None):
     """{"factors": [key, ...], "matrix": [[corr_or_None, ...], ...]} --
     pairwise Spearman rank correlation between every two FACTOR_WEIGHTS
     factors' own ranks (NOT vs. forward return like factor_rank_ic --
@@ -2075,7 +2290,7 @@ def factor_rank_correlation(history_dir, daily_history):
     index = {key: i for i, key in enumerate(factor_keys)}
     pair_obs = {}
     for week_iso, path in _history_files(history_dir):
-        ranks_by_factor, scorable = _week_factor_ranks(week_iso, path, daily_history)
+        ranks_by_factor, scorable = _week_factor_ranks(week_iso, path, daily_history, yf_grade_events)
         if not scorable:
             continue
         present = [fa for fa in factor_keys if ranks_by_factor.get(fa)]
@@ -2102,11 +2317,22 @@ def factor_rank_correlation(history_dir, daily_history):
     return {"factors": factor_keys, "matrix": matrix}
 
 
-def build_backtest(history_dir, daily_file, hourly_file=None):
+def build_backtest(history_dir, daily_file, hourly_file=None, yf_grade_events=None):
     """See module docstring. Returns the JSON-ready result dict. Weeks with
     no price coverage yet -- the newest snapshot whose forward week hasn't
     finished, or any week older than IB's ~3-month daily history -- are
     dropped rather than rendered as an all-blank column.
+
+    `yf_grade_events` ({ticker: [events]}, from RAW_STATEMENTS_FILE's own
+    "upgradesDowngrades" -- see main.recalc's own consensus_scores_yf
+    build), when given, lets analyst_yf's own IC/correlation be
+    reconstructed for every archived week this real, dated grade history
+    already reaches back to, not just weeks going forward -- see
+    _week_factor_ranks' own docstring for why this factor is a second
+    exception to the "most factors only get an IC from the week they
+    were added onward" rule. Omit (None, the default) to fall back to
+    the archived analystConsensusYf column, which is empty/missing for
+    every week before this factor existed.
 
     `hourly_file` (HOURLY_HISTORY_FILE), when given, additionally
     recomputes momentum/meanReversion for EVERY week as of that week's
@@ -2145,26 +2371,26 @@ def build_backtest(history_dir, daily_file, hourly_file=None):
         # across every archived week, tail-weighted (see factor_rank_ic's
         # own docstring) -- surfaced on the Scoring tab next to each
         # factor's weight.
-        "factorIC": factor_rank_ic(history_dir, closes, daily_history),
+        "factorIC": factor_rank_ic(history_dir, closes, daily_history, yf_grade_events),
         # Per-factor IC at a ~1-month forward hold instead of 1 week, via
         # the within-week-averaged + t-test method (see
         # factor_rank_ic_monthly's own docstring for why this one uses a
         # different method than factorIC above, not just a different
         # hold length) -- surfaced on the Scoring tab next to factorIC.
-        "factorICMonthly": factor_rank_ic_monthly(history_dir, closes, daily_history),
+        "factorICMonthly": factor_rank_ic_monthly(history_dir, closes, daily_history, yf_grade_events),
         # Factor-vs-factor Spearman correlation matrix (see
         # factor_rank_correlation's own docstring) -- surfaced on the
         # Scoring tab next to factorIC, same "pooled across every
         # archived week" convention.
-        "factorCorrelation": factor_rank_correlation(history_dir, daily_history),
+        "factorCorrelation": factor_rank_correlation(history_dir, daily_history, yf_grade_events),
         # IC of the backtest's own COMBINED ranking (score_rows' weighted sum
         # of factor ranks) against actual forward return, as opposed to any
         # one factor in isolation -- see composite_score_ic's own docstring.
         # Explicit instruction, 2026-11-28.
-        "compositeIC": composite_score_ic(history_dir, closes, daily_history),
+        "compositeIC": composite_score_ic(history_dir, closes, daily_history, yf_grade_events),
         # Same composite-score IC, at a ~1-month forward hold instead of 1
         # week -- see composite_score_ic_monthly's own docstring. Surfaced
         # next to compositeIC the same way factorICMonthly sits next to
         # factorIC.
-        "compositeICMonthly": composite_score_ic_monthly(history_dir, closes, daily_history),
+        "compositeICMonthly": composite_score_ic_monthly(history_dir, closes, daily_history, yf_grade_events),
     }

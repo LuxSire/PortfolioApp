@@ -23,7 +23,7 @@ export const GROUP_LABEL: Record<GroupKey, string> = {
   short_strong_sell: 'Short · Strong Sell (10%)',
   short_sell: 'Short · Sell',
   short_blocked: 'Short blocked',
-  hold: 'Hold', // no gates -- the unrated middle, held long as a baseline
+  hold: 'Neutral', // no gates -- the unrated middle, held long as a baseline
 }
 
 // Two nested, non-partitioning reference stats per side (2.5% ⊂ 5% ⊂ the
@@ -116,7 +116,7 @@ export interface GroupStats {
 // _trend_blocks/_short_run_up_blocks are both stubbed to always return
 // False, so neither can fire anymore -- kept in this union only so old
 // archived blockedBy arrays (written before the removal) still type-check.
-export type GateReason = 'trend' | 'run_up' | 'growth' | 'earnings' | 'low_vol'
+export type GateReason = 'trend' | 'run_up' | 'growth' | 'earnings' | 'low_vol' | 'biotech'
 
 export const GATE_REASON_LABEL: Record<GateReason, string> = {
   trend: 'Trend filter (no long <20, no short >80)',
@@ -124,6 +124,7 @@ export const GATE_REASON_LABEL: Record<GateReason, string> = {
   growth: 'Revenue growth too strong to short (>10%)',
   earnings: 'Earnings within the week',
   low_vol: 'Volatility too low (<5% annualized, likely acquisition-capped)',
+  biotech: 'Biotechnology -- never shorted',
 }
 
 export interface BacktestTicker {
@@ -138,6 +139,12 @@ export interface BacktestTicker {
   // modules/sector_groups.sector_weights. null/missing for the common
   // single-industry case (sectorWeights falls back to `sector` above).
   sectors?: { industry: string; weight: number }[] | null
+  // scoring.is_growth_cohort (revenueGrowth > 20% AND negative current
+  // EV/EBITDA) that week -- CUTS ACROSS sector/sectors above (a ticker
+  // can be e.g. Technology AND Growth at once), not a replacement for
+  // either. Added 2026-12-12 so the By-sector breakdown can show Growth
+  // as its own extra row alongside the real sector groups.
+  isGrowthCohort: boolean
   return: number // position P&L, same sign convention as GroupStats.return
   // 0 (best)..1 (worst) score percentile that week -- null when it
   // couldn't be reconstructed (see modules/backtest.py's own `pct`
@@ -161,6 +168,10 @@ export interface BacktestModel {
   portfolio: { return: number | null; count: number }
   portfolioRestricted4: { return: number | null; count: number }
   portfolioRestricted2: { return: number | null; count: number }
+  // Gated Strong Buy long leg (equal-weight 100%) against a 100% short
+  // position in SPY instead of the short-rated book (modules.backtest's
+  // _apply_long_short_spy) -- undefined on an older/not-yet-rebuilt week.
+  portfolioLongShortSPY?: { return: number | null; count: number }
   // Per side, per gate reason that fired at least once this week: the
   // same {return, count} shape as `groups`, restricted to *_blocked rows
   // that failed THAT one reason -- isolates which single rule is behind

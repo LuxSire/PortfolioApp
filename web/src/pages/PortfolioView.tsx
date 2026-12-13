@@ -79,6 +79,9 @@ const BACKTEST_TABS = [
   { key: 'portfolio', label: 'Backtest · Portfolio 10%', name: 'Portfolio (Strong Buy + Strong Sell)' },
   { key: 'portfolioRestricted4', label: 'Backtest · Portfolio 5%', name: 'Portfolio (Strong Buy + Strong Sell) (5%)' },
   { key: 'portfolioRestricted2', label: 'Backtest · Portfolio 2.5%', name: 'Portfolio (Strong Buy + Strong Sell) (2.5%)' },
+  // Long Strong Buy book only, SPY short against it instead of the Strong Sell
+  // book (explicit instruction) -- modules.backtest's own portfolioLongShortSPY series.
+  { key: 'portfolioLongShortSPY', label: 'Backtest · Long SB − Short SPY', name: 'Portfolio (Long Strong Buy − Short SPY)' },
 ] as const
 type BacktestSeriesKey = (typeof BACKTEST_TABS)[number]['key']
 type BacktestJson = { weeks?: { week: string; currentModel?: { daily?: { dates: string[]; series: Record<string, (number | null)[]> } } }[] }
@@ -362,12 +365,6 @@ export default function PortfolioView() {
             )}
             {source === 'live' && (
               <div className="stat">
-                <span className={`n num${(totalRealized ?? 0) >= 0 ? ' good' : ' bad'}`}>{fmtMoney(totalRealized)}</span>
-                <span className="l">Realized</span>
-              </div>
-            )}
-            {source === 'live' && (
-              <div className="stat">
                 <span className={`n num${(totalCommissions ?? 0) >= 0 ? ' good' : ' bad'}`}>
                   {fmtMoney(totalCommissions)}
                 </span>
@@ -485,7 +482,6 @@ export default function PortfolioView() {
                 {source === 'live' && <th>Dividends</th>}
                 {source === 'live' && <th title="Withholding tax">WT</th>}
                 {source === 'live' && <th>Interest</th>}
-                {source === 'live' && <th>Realized</th>}
                 {source === 'live' && <th>Unrealized</th>}
                 <th>Total P&amp;L</th>
                 <th title="Total P&L / prior-day NAV">Total P&amp;L %</th>
@@ -496,7 +492,7 @@ export default function PortfolioView() {
             <tbody>
               {rows.length === 0 && (
                 <tr className="status-row">
-                  <td colSpan={source === 'live' ? 21 : 6}>No daily rows in the query response.</td>
+                  <td colSpan={source === 'live' ? 20 : 6}>No daily rows in the query response.</td>
                 </tr>
               )}
               {[...rows].reverse().map((r) => {
@@ -527,11 +523,6 @@ export default function PortfolioView() {
                     {source === 'live' && <td className="num">{fmtMoneyPlain(r.dividends)}</td>}
                     {source === 'live' && <td className="num">{fmtMoneyPlain(r.withholdingTax ?? null)}</td>}
                     {source === 'live' && <td className="num">{fmtMoneyPlain(r.interest)}</td>}
-                    {source === 'live' && (
-                      <td className={`num ${r.realized === null ? '' : r.realized >= 0 ? 'good' : 'bad'}`}>
-                        {fmtMoneyPlain(r.realized)}
-                      </td>
-                    )}
                     {source === 'live' && (
                       <td className={`num ${r.unrealized === null ? '' : r.unrealized >= 0 ? 'good' : 'bad'}`}>
                         {fmtMoneyPlain(r.unrealized)}

@@ -7,6 +7,7 @@ import {
   RESTRICTED_PCT_4,
   RESTRICTED_PCT_2,
   type Backtest,
+  type BacktestModel,
   type BacktestWeek,
   type GateReason,
   type GroupKey,
@@ -58,7 +59,7 @@ function fmtN(n: number | null | undefined) {
 // weeks for the row label; this is just that same number, week by week.
 function fmtCellN(n: number | null | undefined) {
   if (!n) return null
-  return <span className="cell-n"> ({n})</span>
+  return <span className="cell-n"> ({Math.round(n * 100) / 100})</span>
 }
 // Average count across only the weeks compoundReturn would actually fold
 // in (return !== null/undefined) -- matches compoundReturn's own
@@ -125,13 +126,69 @@ function annualizedReturn(returns: (number | null | undefined)[]): number | null
   if (compounded === null || valid.length === 0) return null
   return (1 + compounded) ** (52 / valid.length) - 1
 }
+const TRADING_DAYS_PER_YEAR = 252
+
+// Daily-return-based vol/Sharpe for a row that has a matching DAILY series
+// in currentModel.daily.series (modules/backtest.py's _daily_series) --
+// explicit instruction: use real daily volatility, annualized (sample
+// stdev x sqrt(252)), instead of the un-annualized weekly-return stdev
+// weeklyStats() below computes, for every row where daily data actually
+// exists. Stitches that series across every archived week (a later week
+// wins on an overlapping date, same convention PortfolioView.tsx's own
+// backtestRows uses), same as riskStats' caller passes the WHOLE `weeks`
+// array (not the paged subset) so this always summarizes the whole
+// backtest. Sharpe = annualized compounded return / annualized vol (no
+// risk-free rate, same no-risk-free convention weeklyStats uses -- none
+// was specified for this page). null when fewer than 2 days are on file,
+// or when this row has no daily series at all (an older/not-yet-rebuilt
+// week, or a row -- a baseline, a blocked-reason bucket, a per-rating
+// bucket -- that was never given one), so callers can fall back to
+// weeklyStats below for that row.
+function dailyStats(weeks: BacktestWeek[], seriesKey: string): { vol: number; sharpe: number | null; ann: number } | null {
+  const byDate: Record<string, number> = {}
+  for (const w of weeks) {
+    const d = w.currentModel.daily
+    const series = d?.series?.[seriesKey]
+    if (!d || !series) continue
+    d.dates.forEach((date, i) => {
+      const v = series[i]
+      if (v !== null && v !== undefined) byDate[date] = v
+    })
+  }
+  const daily = Object.keys(byDate)
+    .sort()
+    .map((date) => byDate[date])
+  const n = daily.length
+  if (n < 2) return null
+  const mean = daily.reduce((a, b) => a + b, 0) / n
+  const variance = daily.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1)
+  const stdDev = Math.sqrt(variance)
+  const vol = stdDev * Math.sqrt(TRADING_DAYS_PER_YEAR)
+  const compounded = daily.reduce((acc, r) => acc * (1 + r), 1) - 1
+  const ann = (1 + compounded) ** (TRADING_DAYS_PER_YEAR / n) - 1
+  const sharpe = vol > 0 ? ann / vol : null
+  return { vol, sharpe, ann }
+}
+
 // Small-font "avg wk · ann · vol · Sharpe" line, meant to sit right under
 // a row's Compounded % (same cell) -- see avgWeeklyReturn/weeklyStats/
 // annualizedReturn above. Avg/ann shown even when vol/Sharpe can't be (a
 // single-week row has no variance to compute a vol from).
-function riskStats(returns: (number | null | undefined)[]) {
-  const { vol, sharpe } = weeklyStats(returns)
+// daily (optional): this row's own dailyStats() result, when its series
+// exists -- ann/vol/Sharpe then come from that (real daily vol,
+// annualized) instead of the weekly-return-based figures, per-row,
+// exactly as available. "avg wk" always stays the plain weekly mean --
+// it's a weekly-return figure by name, not something daily data replaces.
+function riskStats(returns: (number | null | undefined)[], daily?: { vol: number; sharpe: number | null; ann: number } | null) {
   const avg = avgWeeklyReturn(returns)
+  if (daily) {
+    return (
+      <span className="cell-risk-stats">
+        avg wk {fmtPct(avg)} · ann {fmtPct(daily.ann)} · vol {fmtVol(daily.vol)} · Sharpe {fmtRatio(daily.sharpe)}
+      </span>
+    )
+  }
+  const { vol, sharpe } = weeklyStats(returns)
   const ann = annualizedReturn(returns)
   if (ann === null && vol === null) return null
   return (
@@ -218,6 +275,16 @@ export default function BacktestingView() {
   // day-by-day series doesn't have as clean a "restricted to sector X"
   // meaning.
   const [sectorFilter, setSectorFilter] = useState<string>('all')
+  // "Actual" (the rating each week's own archived snapshot actually
+  // shipped with, under whatever FACTOR_WEIGHTS were live back then) vs
+  // "Recalculated" (the same archived factor columns, re-scored with
+  // TODAY's FACTOR_WEIGHTS -- modules/backtest.py's currentModel). The
+  // page used to read currentModel unconditionally everywhere with no
+  // toggle and no label -- explicit instruction, 2026-12-12: make the
+  // choice explicit and let either be viewed. Default stays
+  // 'recalculated' to match the page's prior always-currentModel
+  // behavior.
+  const [variant, setVariant] = useState<'actual' | 'recalculated'>('recalculated')
 
   useEffect(() => {
     fetch('/backtest.json')
@@ -231,13 +298,23 @@ export default function BacktestingView() {
   // from) sectorGroups.js's own EXACT/KEYWORD_FALLBACKS list.
   const availableSectors = useMemo(() => {
     const set = new Set<string>()
+    let hasGrowth = false
     for (const w of data?.weeks ?? []) {
-      for (const t of w.currentModel.tickers) {
+      const model: BacktestModel = variant === 'recalculated' ? w.currentModel : w
+      for (const t of model.tickers) {
         for (const g of Object.keys(sectorWeights(t))) set.add(g)
+        if (t.isGrowthCohort) hasGrowth = true
       }
     }
-    return [...set].sort()
-  }, [data])
+    const sorted = [...set].sort()
+    // Growth (scoring.is_growth_cohort) isn't one of sectorWeights' own
+    // broad sector groups -- it cuts ACROSS them (see sectorRows' own
+    // comment) -- so it's appended separately rather than folding into
+    // the sort above, same "its own extra option" treatment the By-
+    // sector table gives it. Pinned last rather than sorted alphabetically
+    // in with the real sectors, so it reads as the odd one out.
+    return hasGrowth ? [...sorted, 'Growth'] : sorted
+  }, [data, variant])
 
   // Full history, oldest-first -- feeds every Compounded/n/avg-ann-vol-
   // Sharpe figure on the page, which always summarizes the WHOLE
@@ -248,8 +325,16 @@ export default function BacktestingView() {
   // without touching the rendering logic below it.
   const weeks = useMemo(() => {
     const raw = data?.weeks ?? []
-    if (sectorFilter === 'all') return raw
+    // Whichever model the toggle picked, selected ONCE here so every
+    // downstream read of `w.currentModel` elsewhere in this file (left
+    // unchanged -- see the toggle's own comment above) actually gets
+    // the chosen variant: this always writes the selection back into
+    // the `currentModel` slot, sector-filtered or not.
     return raw.map((w): BacktestWeek => {
+      const base: BacktestModel = variant === 'recalculated' ? w.currentModel : w
+      if (sectorFilter === 'all') {
+        return { ...w, currentModel: base }
+      }
       // A ticker with a curated multi-industry split (e.g. SPOT's
       // Communication Services / Technology blend) contributes
       // FRACTIONALLY to this sector's stats -- weighted by its own
@@ -257,8 +342,14 @@ export default function BacktestingView() {
       // excluded by a single hard getSectorGroup bucket (see
       // sectorGroups.js's own sectorWeights/Python twin
       // modules/sector_groups.sector_weights for why).
-      const weightOf = (t: (typeof w.currentModel.tickers)[number]) => sectorWeights(t)[sectorFilter] ?? 0
-      const tickers = w.currentModel.tickers.filter((t) => weightOf(t) > 0)
+      // 'Growth' is the one sectorFilter value that isn't a real
+      // sectorWeights key (see availableSectors' own comment) -- full
+      // weight 1 when the ticker's own is_growth_cohort flag is set,
+      // 0 otherwise, same boolean-not-fractional treatment sectorRows
+      // gives it.
+      const weightOf = (t: (typeof base.tickers)[number]) =>
+        sectorFilter === 'Growth' ? (t.isGrowthCohort ? 1 : 0) : sectorWeights(t)[sectorFilter] ?? 0
+      const tickers = base.tickers.filter((t) => weightOf(t) > 0)
       const meanReturn = (rows: typeof tickers): GroupStats => {
         const valid = rows.filter((t) => t.return !== null && t.return !== undefined)
         const totalWeight = valid.reduce((s, t) => s + weightOf(t), 0)
@@ -317,12 +408,35 @@ export default function BacktestingView() {
       const portfolio = portfolioOf('long_strong_buy', 'short_strong_sell')
       const portfolioRestricted4 = portfolioOf('long_strong_buy_restricted_4', 'short_strong_sell_restricted_4')
       const portfolioRestricted2 = portfolioOf('long_strong_buy_restricted_2', 'short_strong_sell_restricted_2')
+      // SPY itself has no sector, so its own leg of base.portfolioLongShortSPY
+      // doesn't change with the filter -- only the long_strong_buy leg
+      // combined with it does. Back that leg's own return out of the
+      // FULL-universe combined figure (same "spy leg = combined minus the
+      // long leg that went into it" relationship _apply_long_short_spy's
+      // own daily-sum-then-compound built), then recombine with THIS
+      // sector's long_strong_buy return -- same additive approximation
+      // portfolioOf above already uses for the other Portfolio rows,
+      // rather than reopening the backend's own daily series here. Falls
+      // back to null (not 0) when the base figure itself was null -- no
+      // SPY price coverage that week means there's nothing to reattribute.
+      const basePortfolioSpy = base.portfolioLongShortSPY ?? null
+      const baseLongStrongBuy = base.groups.long_strong_buy?.return ?? null
+      const spyLegReturn =
+        basePortfolioSpy?.return != null && baseLongStrongBuy != null ? basePortfolioSpy.return - baseLongStrongBuy : null
+      const sectorLongStrongBuy = groups.long_strong_buy?.return ?? null
+      const portfolioLongShortSPY =
+        basePortfolioSpy == null
+          ? undefined
+          : {
+              return: spyLegReturn == null && sectorLongStrongBuy == null ? null : (sectorLongStrongBuy ?? 0) + (spyLegReturn ?? 0),
+              count: groups.long_strong_buy?.count ?? 0,
+            }
       return {
         ...w,
-        currentModel: { ...w.currentModel, tickers, groups, portfolio, portfolioRestricted4, portfolioRestricted2 },
+        currentModel: { ...base, tickers, groups, portfolio, portfolioRestricted4, portfolioRestricted2, portfolioLongShortSPY },
       }
     })
-  }, [data, sectorFilter])
+  }, [data, sectorFilter, variant])
   const WEEKS_PER_PAGE = 4
   // Newest first, paginated -- explicit instruction: the week columns
   // were only ever going to keep expanding rightward otherwise. Page 0 =
@@ -474,7 +588,7 @@ export default function BacktestingView() {
         </td>
         <td className={`num ${compoundedClass}`}>
           {fmtPct(compounded)}
-          {riskStats(weeks.map((w) => w.currentModel.groups[key]?.return))}
+          {riskStats(weeks.map((w) => w.currentModel.groups[key]?.return), dailyStats(weeks, key))}
         </td>
         {pagedWeeks.map((w) => {
           const c = w.currentModel.groups[key]
@@ -534,11 +648,24 @@ export default function BacktestingView() {
     return out
   }, [allRatedLongByWeek, allRatedShortByWeek, weeks])
 
-  // Same population as the "Recommendation groups" table (current-model,
-  // rescored) but restricted to actual positions -- *_blocked rows
-  // excluded, same reasoning the Portfolio row above already applies --
-  // then bucketed by the broad Yahoo-style sector group (sectorWeights,
-  // the same grouping SectorFilter/Positions use) instead of long/short.
+  // Same long_strong_buy/short_strong_sell population as the Portfolio
+  // row above -- NOT every non-blocked group. long_buy/short_sell/hold
+  // are deliberately excluded here even though they're real groups
+  // elsewhere on this page: hold in particular is ~63% of the universe
+  // by count (confirmed live) and is only EVER given a return at all as
+  // a synthetic "held long anyway" benchmark figure (see _build_week's
+  // own "long_* and hold both held long" comment) -- it was never an
+  // actual position, so pooling it in here swamped the real Strong Buy/
+  // Strong Sell signal with untraded noise and could even sign-flip a
+  // sector's own number (explicit instruction, 2026-12-12, after a
+  // sector check showed several sectors reading negative here with ZERO
+  // actual Strong Buy/Strong Sell picks behind the number at all).
+  // SPY itself never had a per-ticker row (its leg is a daily-series
+  // overlay, see _apply_long_short_spy) so it was never in this table
+  // and isn't affected by this filter either way -- it keeps reporting
+  // through the Portfolio (Long Strong Buy − Short SPY) row above.
+  // Bucketed by the broad Yahoo-style sector group (sectorWeights, the
+  // same grouping SectorFilter/Positions use) instead of long/short.
   // Equal-weight mean of position P&L per sector per week, same sign
   // convention as everywhere else on this page (positive = the call
   // worked, long or short).
@@ -550,13 +677,25 @@ export default function BacktestingView() {
     const bySector = new Map<string, Map<string, [number, number][]>>()
     for (const w of weeks) {
       for (const t of w.currentModel.tickers) {
-        if (t.group === 'long_blocked' || t.group === 'short_blocked') continue
+        if (t.group !== 'long_strong_buy' && t.group !== 'short_strong_sell') continue
         for (const [sector, weight] of Object.entries(sectorWeights(t))) {
           if (!weight) continue
           if (!bySector.has(sector)) bySector.set(sector, new Map())
           const byWeek = bySector.get(sector) as Map<string, [number, number][]>
           if (!byWeek.has(w.week)) byWeek.set(w.week, [])
           byWeek.get(w.week)!.push([t.return, weight])
+        }
+        // Growth cohort (scoring.is_growth_cohort) is its OWN extra row,
+        // not one of the sector buckets above -- it cuts ACROSS sector
+        // (a ticker can be e.g. Technology AND Growth at once), so it's
+        // added with full weight 1.0 alongside whichever real sector(s)
+        // this ticker already contributed to above, not instead of them
+        // (explicit instruction, 2026-12-12).
+        if (t.isGrowthCohort) {
+          if (!bySector.has('Growth')) bySector.set('Growth', new Map())
+          const byWeek = bySector.get('Growth') as Map<string, [number, number][]>
+          if (!byWeek.has(w.week)) byWeek.set(w.week, [])
+          byWeek.get(w.week)!.push([t.return, 1])
         }
       }
     }
@@ -635,6 +774,16 @@ export default function BacktestingView() {
           >
             Daily
           </button>
+          <label
+            className="sector-filter"
+            title="Actual: the rating each week's own archived snapshot actually shipped with, under whatever factor weights were live back then -- frozen, never changes. Recalculated: the same archived factor columns re-scored with TODAY's factor weights (modules/backtest.py's currentModel) -- moves whenever weights change, even for weeks archived before that change."
+          >
+            Model:{' '}
+            <select value={variant} onChange={(e) => setVariant(e.target.value as 'actual' | 'recalculated')}>
+              <option value="recalculated">Recalculated</option>
+              <option value="actual">Actual</option>
+            </select>
+          </label>
           {view === 'weekly' && (
             <label
               className="sector-filter"
@@ -718,11 +867,12 @@ export default function BacktestingView() {
                   {sectionHeaderRow('Portfolio')}
                   {(
                     [
-                      ['Portfolio (Strong Buy + Strong Sell) (2.5%)', (w: (typeof weeks)[number]) => w.currentModel.portfolioRestricted2],
-                      ['Portfolio (Strong Buy + Strong Sell) (5%)', (w: (typeof weeks)[number]) => w.currentModel.portfolioRestricted4],
-                      ['Portfolio (Strong Buy + Strong Sell) (10%)', (w: (typeof weeks)[number]) => w.currentModel.portfolio],
+                      ['Portfolio (Strong Buy + Strong Sell) (2.5%)', (w: (typeof weeks)[number]) => w.currentModel.portfolioRestricted2, 'portfolioRestricted2'],
+                      ['Portfolio (Strong Buy + Strong Sell) (5%)', (w: (typeof weeks)[number]) => w.currentModel.portfolioRestricted4, 'portfolioRestricted4'],
+                      ['Portfolio (Strong Buy + Strong Sell) (10%)', (w: (typeof weeks)[number]) => w.currentModel.portfolio, 'portfolio'],
+                      ['Portfolio (Long Strong Buy − Short SPY)', (w: (typeof weeks)[number]) => w.currentModel.portfolioLongShortSPY, 'portfolioLongShortSPY'],
                     ] as const
-                  ).map(([label, accessor]) => (
+                  ).map(([label, accessor, dailyKey]) => (
                     <tr key={label}>
                       {(() => {
                         const compounded = compoundReturn(weeks.map((w) => accessor(w)?.return))
@@ -737,7 +887,7 @@ export default function BacktestingView() {
                             </td>
                             <td className={`num ${compoundedClass}`}>
                               {fmtPct(compounded)}
-                              {riskStats(weeks.map((w) => accessor(w)?.return))}
+                              {riskStats(weeks.map((w) => accessor(w)?.return), dailyStats(weeks, dailyKey))}
                             </td>
                           </>
                         )
@@ -762,7 +912,7 @@ export default function BacktestingView() {
                     </td>
                     <td className={`num ${signClass(compoundReturn(weeks.map((w) => allLongByWeek[w.week]?.return)))}`}>
                       {fmtPct(compoundReturn(weeks.map((w) => allLongByWeek[w.week]?.return)))}
-                      {riskStats(weeks.map((w) => allLongByWeek[w.week]?.return))}
+                      {riskStats(weeks.map((w) => allLongByWeek[w.week]?.return), dailyStats(weeks, 'all_long'))}
                     </td>
                     {pagedWeeks.map((w) => {
                       const c = allLongByWeek[w.week]
@@ -781,7 +931,7 @@ export default function BacktestingView() {
                     </td>
                     <td className={`num ${signClass(compoundReturn(weeks.map((w) => allRatedLongShortByWeek[w.week]?.return)))}`}>
                       {fmtPct(compoundReturn(weeks.map((w) => allRatedLongShortByWeek[w.week]?.return)))}
-                      {riskStats(weeks.map((w) => allRatedLongShortByWeek[w.week]?.return))}
+                      {riskStats(weeks.map((w) => allRatedLongShortByWeek[w.week]?.return), dailyStats(weeks, 'allRatedLongShort'))}
                     </td>
                     {pagedWeeks.map((w) => {
                       const c = allRatedLongShortByWeek[w.week]
@@ -849,7 +999,7 @@ export default function BacktestingView() {
                           <td className={`num ${compoundedClass}`}>
                             {fmtPct(compounded)}
                             {g !== 'long_blocked' && g !== 'short_blocked' && g !== 'hold'
-                              ? riskStats(weeks.map((w) => w.currentModel.groups[g]?.return))
+                              ? riskStats(weeks.map((w) => w.currentModel.groups[g]?.return), dailyStats(weeks, g))
                               : null}
                           </td>
                           {pagedWeeks.map((w) => {
@@ -876,11 +1026,15 @@ export default function BacktestingView() {
               positive always means the pick worked. Each position is held 5 trading days, or closed earlier at the
               close of the first day that moves ≥ 1.5σ in its favour (σ = its 3-month daily volatility at entry) —
               take-profit. n (next to a row's label = that row's average across weeks; next to a weekly
-              cell, in parens = that week's own count) = candidates with IB daily bars in the window. The small line under each Compounded figure is that row's own weekly
-              average weekly return (simple mean of its weeks), annualized return, weekly volatility (population stdev
-              of its weekly returns) and a Sharpe built on the COMPOUNDED return over that volatility -- not the
-              standard annualized Sharpe, and no risk-free rate subtracted. Needs at least 2 weeks with a return to compute;
-              "—" otherwise.
+              cell, in parens = that week's own count) = candidates with IB daily bars in the window. The small line under each Compounded figure is that row's own
+              average weekly return (simple mean of its weeks), an annualized return, a volatility and a Sharpe. For a row
+              with a real daily return series (Portfolio and its 5%/2.5% cuts, Long/Short Strong Buy/Sell and their own
+              5%/2.5% cuts, All long, All rated long − all rated short) the latter three come from that daily series:
+              annualized sample stdev of daily returns (x √252) for volatility, annualized compounded return ÷ that
+              volatility for Sharpe — no risk-free rate subtracted, since none was specified. Every other row (baselines
+              with no daily series, blocked-reason buckets, Buy/Sell/Hold) falls back to its own weekly-return stdev
+              (population, un-annualized) with Sharpe built on the compounded return over that weekly volatility instead.
+              Needs at least 2 observations (days or weeks, whichever that row uses) to compute; "—" otherwise.
               "blocked" = failed an entry gate (the Trend filter (weak stocks not bought, strong ones not sold), a simulation pointing the wrong way, too-strong revenue growth to short, or earnings within the week) — the daily-move gate is live-only (RecommendationsView.tsx), not applied here, so it's never a reason in this backtest. A working
               gate makes the blocked group worse than its un-blocked counterpart. Short interest is no longer one of
               these — it's a continuous scoring factor now (short_interest_rank), not a gate, after a working gate
@@ -935,7 +1089,7 @@ export default function BacktestingView() {
                         {pagedWeeks.map((w) => {
                           const c = r.byWeek[w.week]
                           return (
-                            <td key={w.week} className={`num ${signClass(c?.return ?? null)}`} title={c?.count ? `${c.count} names` : undefined}>
+                            <td key={w.week} className={`num ${signClass(c?.return ?? null)}`} title={c?.count ? `${Math.round(c.count * 100) / 100} names` : undefined}>
                               {fmtPct(c?.return ?? null)}
                               {fmtCellN(c?.count)}
                             </td>
@@ -950,8 +1104,15 @@ export default function BacktestingView() {
             <p className="dataset-note">
               Same current-model, position-signed P&amp;L as the table above (positive always means the pick worked,
               long or short), pooled into the broad Yahoo-style sector groups (SectorFilter/Positions' own grouping)
-              instead of long/short — and restricted to actual positions, *_blocked rows excluded, same as the
-              Portfolio row above. Rows sorted by compounded return, best first.
+              instead of long/short — restricted to the gated Strong Buy long leg + gated Strong Sell short leg only
+              (the Portfolio row's own population), not every non-blocked group: long_buy/short_sell/hold are real
+              ratings but were never actual positions here, and hold especially (~63% of the universe by count) would
+              otherwise swamp the real signal with untraded noise. SPY's own short leg has no per-ticker/sector row
+              (it's a daily-series overlay, not a ticker) and keeps reporting through the Portfolio (Long Strong Buy
+              − Short SPY) row above, unaffected by this table. "Growth" is an extra row, not a real sector group —
+              scoring.is_growth_cohort (revenueGrowth &gt; 20% AND negative current EV/EBITDA) cuts ACROSS the real
+              sectors, so a ticker contributes to both its own sector row AND Growth, full weight on each, rather
+              than splitting between them. Rows sorted by compounded return, best first.
             </p>
           </section>
 

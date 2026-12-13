@@ -1,10 +1,10 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
-import { ChevronDown, ChevronRight } from 'lucide-react'
+import { ChevronDown, ChevronRight, X } from 'lucide-react'
 import { parseCSV } from '../csv'
 import { earningsUrgencyClass } from '../earnings'
 import { getSectorGroup, sectorGroupLabel } from '../sectorGroups'
 import { getSectorIcon } from '../sectorIcons'
-import { IB_STREAM_URL } from '../ibStream'
+import { IB_GEMINI_POSITIONS_URL, IB_STREAM_URL } from '../ibStream'
 import { useCashEquivalents } from '../nonEquityHoldings'
 import { avgInsiderScore, avgNewsSentiment, fmtNum, fmtPct as fmtPctFactor, rankTo100, ratingClass, toNum } from '../screenerFactors'
 import { assetPnlClass, rangeClass } from '../colorRules'
@@ -1210,6 +1210,37 @@ export default function PositionsView() {
     })
   }
 
+  // Gemini commentary on the current book -- POST /api/gemini-positions-
+  // analysis (ib_server.py), which reads positions/prices server-side, so
+  // this request carries no body. One-shot per click, not polled.
+  const [geminiLoading, setGeminiLoading] = useState(false)
+  const [geminiAnalysis, setGeminiAnalysis] = useState<string | null>(null)
+  const [geminiError, setGeminiError] = useState<string | null>(null)
+  function runGeminiAnalysis() {
+    setGeminiLoading(true)
+    setGeminiError(null)
+    fetch(IB_GEMINI_POSITIONS_URL, { method: 'POST' })
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.error) setGeminiError(data.error)
+        else setGeminiAnalysis(data.analysis)
+      })
+      .catch((e) => setGeminiError(String(e)))
+      .finally(() => setGeminiLoading(false))
+  }
+  function closeGeminiModal() {
+    setGeminiAnalysis(null)
+    setGeminiError(null)
+  }
+  useEffect(() => {
+    if (!geminiAnalysis && !geminiError) return
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') closeGeminiModal()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [geminiAnalysis, geminiError])
+
   return (
     <div className="positions-page positions-view">
       <header className="masthead">
@@ -1401,6 +1432,9 @@ export default function PositionsView() {
             {t.label}
           </button>
         ))}
+        <button type="button" className="tab-btn" disabled={geminiLoading} onClick={runGeminiAnalysis}>
+          {geminiLoading ? 'Asking Gemini…' : 'Analyze with Gemini'}
+        </button>
       </div>
 
       {tab === 'trades' && (closedTodayRows.length > 0 || openedTodayRows.length > 0) && (
@@ -1750,6 +1784,25 @@ export default function PositionsView() {
       )}
       {tab === 'positions' && (
         <PortfolioPnlHistogram values={portfolioVol.dailyPnl} var95={portfolioVol.var95Dollar} var99={portfolioVol.var99Dollar} />
+      )}
+      {(geminiAnalysis || geminiError) && (
+        <div className="modal-backdrop" onClick={closeGeminiModal}>
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>Gemini: Position Analysis</h2>
+              <button type="button" className="modal-close" onClick={closeGeminiModal} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="modal-body">
+              {geminiError ? (
+                <p className="bad">{geminiError}</p>
+              ) : (
+                <pre style={{ whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{geminiAnalysis}</pre>
+              )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   )

@@ -31,6 +31,7 @@
   --maths-raw: #a8820a;
   --maths-calc: #cf6a12;
   --maths-out: #1f8a5b;
+  --maths-provider: #8054c7;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -57,6 +58,7 @@
     --maths-raw: #f2c94c;
     --maths-calc: #ff9f43;
     --maths-out: #3ecf8e;
+    --maths-provider: #b48ee8;
   }
 }
 
@@ -580,6 +582,28 @@ header.masthead .title-block h1 {
 }
 
 .print-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+// Same pill treatment as .print-btn above, for FactsheetView.tsx's
+// Live/Backtest portfolio-source dropdown.
+.factsheet-source-select {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.factsheet-source-select:hover {
+  color: var(--ink);
+  border-color: var(--muted);
+}
+
+.factsheet-source-select:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
@@ -3785,6 +3809,55 @@ tr.has-notes {
   color: var(--warn);
 }
 
+.sizer-l2-panel {
+  margin: 0 0 20px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.sizer-l2-heading {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.sizer-l2-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.sizer-l2-table th,
+.sizer-l2-table td {
+  padding: 4px 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sizer-l2-table th {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.sizer-l2-bid {
+  color: var(--good);
+}
+
+.sizer-l2-ask {
+  color: var(--bad);
+}
+
+.sizer-l2-note {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .sim-note-text {
   margin: 12px 0 16px;
   line-height: 1.5;
@@ -4020,6 +4093,7 @@ tr.has-notes {
 .maths-raw { color: var(--maths-raw); font-weight: 600; }
 .maths-calc { color: var(--maths-calc); font-weight: 600; }
 .maths-out { color: var(--maths-out); font-weight: 600; }
+.maths-provider { color: var(--maths-provider); font-weight: 600; }
 
 .maths-legend {
   display: flex;
@@ -4032,6 +4106,71 @@ tr.has-notes {
 .maths-table-scroll { overflow-x: auto; }
 .maths-table-scroll table { font-size: 13px; }
 .maths-table-scroll td, .maths-table-scroll th { vertical-align: top; text-align: left; }
+
+/* MathsView.tsx's "Factors" sub-tab (FactorsPanel.tsx) -- a left-hand
+   factor picker, one sub-page per factor on the right, same colour
+   tokens as the Formulas sub-tab. */
+.factors-subtitle { margin: 0 0 16px; font-size: 13px; color: var(--muted); }
+
+.factors-layout {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.factors-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 0 0 240px;
+  position: sticky;
+  top: 12px;
+}
+
+.factors-nav-btn {
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.factors-nav-btn:hover {
+  color: var(--accent);
+}
+
+.factors-nav-btn.active {
+  background: var(--surface-2, rgba(127, 127, 127, 0.12));
+  border-color: var(--border, rgba(127, 127, 127, 0.3));
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.factors-nav-btn.unwritten {
+  color: var(--muted);
+  font-style: italic;
+  opacity: 0.6;
+}
+
+.factors-content { flex: 1 1 auto; min-width: 0; color: var(--ink); }
+
+.factors-content pre {
+  background: var(--surface-2);
+  color: var(--ink);
+  padding: 10px 12px;
+  border-radius: 6px;
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+@media (max-width: 720px) {
+  .factors-layout { flex-direction: column; }
+  .factors-nav { flex-direction: row; flex-wrap: wrap; position: static; flex-basis: auto; }
+}
 
 /* ThemesView.tsx's Defensive vs Growth cards */
 .theme-style-list {

@@ -5,6 +5,7 @@ import { fmtEarningsDate } from '../earnings'
 import { mostRecentCompletedTradingDay } from '../ibFreshness'
 import { IB_SCORING_FORMULA_URL, IB_STREAM_URL } from '../ibStream'
 import { useCashEquivalents } from '../nonEquityHoldings'
+import { useL2Depth, type L2TickerDepth } from '../l2Depth'
 import type { ScoringFactor } from '../interfaces/IScoringView'
 import {
   computeShortInterestRanks,
@@ -327,13 +328,13 @@ function useScoringFactors(): ScoringFactor[] | null {
 }
 
 // Picks the weight column matching a candidate's own sector the same way
-// scoring.py's score_rows does for its Financials/Utilities/Real-Estate
-// special cases (see is_financials_sector/is_utilities_sector/
-// is_real_estate_sector) -- everything else, including the Growth cohort
-// (revenueGrowth > 20% AND negative EV/EBITDA, not reproduced here since
-// enterpriseToEbitda isn't sent to the frontend candidate objects), falls
-// back to the Standard column. An approximation for that one cohort, not
-// a bug: Growth-cohort weights are close to Standard's for most factors.
+// scoring.py's score_rows does for its Financials/Utilities special
+// cases (see is_financials_sector/is_utilities_sector) -- everything
+// else, including the Growth cohort (revenueGrowth > 20% AND negative
+// EV/EBITDA, not reproduced here since enterpriseToEbitda isn't sent to
+// the frontend candidate objects), falls back to the Standard column. An
+// approximation for that one cohort, not a bug: Growth-cohort weights
+// are close to Standard's for most factors.
 function factorWeightPct(factors: ScoringFactor[] | null, factor: RationaleFactor | undefined, sector: string | undefined): number | null {
   if (!factors || !factor) return null
   const key = RATIONALE_FACTOR_TO_SCORING_KEY[factor]
@@ -346,9 +347,7 @@ function factorWeightPct(factors: ScoringFactor[] | null, factor: RationaleFacto
       ? row.financialsWeight
       : group === 'Utilities'
         ? row.utilitiesWeight
-        : group === 'Real Estate'
-          ? row.realEstateWeight
-          : row.standardWeight
+        : row.standardWeight
   return Math.round(weight * 1000) / 10
 }
 
@@ -382,7 +381,7 @@ function sidedSignal(value: number, side: 'Long' | 'Short'): Signal {
 function consensusLabel(score: number): string {
   if (score >= 0.5) return 'Strong Buy'
   if (score > 0.15) return 'Buy'
-  if (score >= -0.15) return 'Hold'
+  if (score >= -0.15) return 'Neutral'
   if (score > -0.5) return 'Sell'
   return 'Strong Sell'
 }
@@ -482,6 +481,14 @@ function earningsGrowthLine(c: Candidate, side: 'Long' | 'Short'): RationaleLine
     signal: revenueGrowthSignal(c.earningsGrowth, expected, side),
     factor: 'earningsGrowth',
   }
+}
+
+// Informational only -- no thumb/factor, operating margin quality isn't
+// side-flipped the way revenue/earnings growth are (a fat margin isn't
+// "bad" for a short the way strong growth is).
+function operatingMarginLine(c: Candidate): RationaleLine | null {
+  if (c.operatingMargins === null || c.operatingMargins === undefined) return null
+  return { text: `Op margin ${fmtPct(c.operatingMargins)}`, signal: null }
 }
 
 // Fwd PE alongside yearly EPS volatility, shown together in one line --
@@ -850,6 +857,9 @@ function rationaleLines(
 
   const earningsGrowth = earningsGrowthLine(c, side)
   if (earningsGrowth) lines.push(earningsGrowth)
+
+  const operatingMargin = operatingMarginLine(c)
+  if (operatingMargin) lines.push(operatingMargin)
 
   const fwdPeExp = fwdPeExpLine(c)
   if (fwdPeExp) lines.push(fwdPeExp)
@@ -1248,6 +1258,18 @@ function PriceStat({
               moveBlocks && side ? ` — beyond ${side === 'Long' ? '+' : '-'}1σ, no new ${side === 'Long' ? 'long' : 'short'}` : ''
             }`}
           >
+            {/* Explicit instruction, 2026-11-25: the %-move itself was only ever
+                shown as text via .live-price above, which only renders when this
+                ticker has an active live tick -- off-hours or outside the
+                live-priced top-N, a card showed just "(+1.2σ)" with the actual
+                day's % buried in this span's title tooltip. Now the % is always
+                shown here too, color-coded same as .live-price, so every card
+                has a visible % regardless of live-tick availability. */}
+            {!live && (
+              <span className={`move-period ${Math.abs(move.move) <= 0.005 ? 'perf-neutral' : move.move >= 0 ? 'perf-pos' : 'perf-neg'}`}>
+                {fmtPct(move.move)}{' '}
+              </span>
+            )}
             ({fmtSigma(move.z)})
           </span>
         )}
@@ -1488,14 +1510,24 @@ const CloseCard = memo(function CloseCard({
           <span className="recommendation-name">{c.name}</span>
         </div>
         <div className="recommendation-badges">
-          <span className={`recommendation-action ${c.hasRatingReason ? 'recommendation-action-close' : 'recommendation-action-review'}`}>
+          <span
+            className={`recommendation-action ${
+              c.hasRatingReason
+                ? 'recommendation-action-close'
+                : c.reasons.length > 0
+                  ? 'recommendation-action-review'
+                  : 'recommendation-action-stay'
+            }`}
+          >
             {c.hasRatingReason
               ? c.closeSide === 'Long'
                 ? 'Close long'
                 : 'Close short'
-              : c.closeSide === 'Long'
-                ? 'Review long'
-                : 'Review short'}
+              : c.reasons.length > 0
+                ? c.closeSide === 'Long'
+                  ? 'Review long'
+                  : 'Review short'
+                : 'Stay'}
           </span>
           <span className={`rec-badge ${ratingClass(c.rating)}`}>{c.rating || 'Unrated'}</span>
         </div>
@@ -1886,6 +1918,21 @@ function lowVolBlocksEntry(priceVolAnnualized: number | null | undefined): boole
   return vol !== null && vol < VOL_GATE_MIN_ANNUALIZED
 }
 
+// Never short Biotechnology -- explicit instruction, 2026-12-12, after the
+// backtest's ACTUAL (live-rating) model showed Healthcare shorts a
+// consistent ~20pp drag vs. the rest of the short book, and the
+// RECALCULATED (today's-weights) model showed Biotech specifically losing
+// -11% compounded on its own short leg -- see modules/scoring.py's own
+// FACTOR_WEIGHTS comment for the fuller writeup. Long side is untouched
+// (Biotech stays fully scored/longable); this only blocks a NEW short.
+// c.sector is the granular yfinance industry, not the broad sector group
+// (see the comment above sectorRelStrengthLine's own c.sector use) --
+// "Biotechnology" is the exact industry string, same as
+// scoring.is_biotech_sector's own BIOTECH_SECTORS set.
+function biotechBlocksEntry(sector: string | null | undefined): boolean {
+  return sector === 'Biotechnology'
+}
+
 // Daily-move gate -- explicit instruction: no NEW long when today's move is
 // above +1 sd of the stock's own daily returns, no NEW short below -1 sd
 // (next-day reversal: a big up day tends to give some back, a big down day
@@ -2001,6 +2048,7 @@ function in25RestrictedPortfolio(
         priceVolAnnualized?: number | null
         revenueGrowth?: number | null
         eulerRevGrowth1y?: number | null
+        sector?: string | null
       }
     | undefined,
   dailyMove: DailyMove | null | undefined,
@@ -2020,6 +2068,7 @@ function in25RestrictedPortfolio(
   if (earningsBlocksEntry(screener?.earningsTimestampStart, now)) return false
   if (lowVolBlocksEntry(screener?.priceVolAnnualized)) return false
   if (side === 'Short' && shortGrowthBlocksEntry({ revenueGrowth: screener?.revenueGrowth, eulerRevGrowth1y: screener?.eulerRevGrowth1y } as Candidate)) return false
+  if (side === 'Short' && biotechBlocksEntry(screener?.sector)) return false
   if (side === 'Long' ? !simReturnOkForLong(simReturn) : !simReturnOkForShort(simReturn)) return false
   return true
 }
@@ -2505,6 +2554,12 @@ function buildRejectionReasons({
         text: `Rev growth ${fmtPct(c.revenueGrowth)} and expected ${fmtPct(c.eulerRevGrowth1y)} — both above ${fmtPct(SHORT_GROWTH_CEILING)}, too strong to short.`,
       })
     }
+    if (biotechBlocksEntry(c.sector)) {
+      reasons.push({
+        type: 'biotech',
+        text: `Biotechnology — never shorted (backtest showed Healthcare shorts a consistent drag, Biotech's own short leg losing on today's model).`,
+      })
+    }
     // shortInterestBlocksEntry gate removed -- explicit instruction, see
     // this file's own removal comment near effectiveShortPctOfFloat/the
     // old SHORT_INTEREST_ENTRY_CAP declaration.
@@ -2675,8 +2730,11 @@ function RulesInfo({
 // quantity of this ticker added on the card's own side (long card -> added
 // long shares, short card -> added short shares). Same three-stat formula
 // PositionsView.tsx's own "Expected Portfolio Performance" masthead uses
-// (Σ forecastReturn × signed $ value / NetLiquidation for the return; the
-// $-P&L-variance decomposition portfolioVolatilityDecomposition uses for the
+// (Σ simReturn × signed $ value / NetLiquidation for the return -- see
+// tickerSimReturn's own comment for why this reads simReturn and not
+// tickerForecast's deterministic forecastReturn, despite the parameter
+// below still being named tickerForecast; the
+// $-P&L-variance decomposition portfolioVolatilityDecomposition uses for
 // vol, annualized × √252; Sharpe = (return - RF) / vol) -- duplicated here
 // rather than imported, this project's existing convention for logic shared
 // across pages (see previousClose's own comment on this file's duplication
@@ -2796,6 +2854,50 @@ function sizerStats(
   return { expectedReturn, annualizedVolPct, sharpe, coveredValue: covered }
 }
 
+// Compact top-of-book table for the position-sizer modal's own L2 panel
+// (explicit instruction, 2026-12-06): modules/l2_depth.py's own
+// aggregated depth (IB reqMktDepth, isSmartDepth=True), bids/asks already
+// sorted best-first by the collector -- rendered as-is, best level on top
+// for both sides. null price/size (shouldn't happen, but _safeFloat on
+// the collector side can produce it) renders as '—' rather than "NaN".
+function fmtL2Price(v: number | null): string {
+  return v === null ? '—' : v.toFixed(2)
+}
+function fmtL2Size(v: number | null): string {
+  return v === null ? '—' : v.toLocaleString()
+}
+
+function L2DepthPanel({ ticker, depth }: { ticker: string; depth: L2TickerDepth | undefined }) {
+  if (!depth || (!depth.bids.length && !depth.asks.length)) return null
+  const rows = Math.max(depth.bids.length, depth.asks.length)
+  return (
+    <div className="sizer-l2-panel">
+      <h3 className="sizer-l2-heading">Level II depth — {ticker}</h3>
+      <table className="sizer-l2-table">
+        <thead>
+          <tr>
+            <th className="num">Bid size</th>
+            <th className="num">Bid</th>
+            <th className="num">Ask</th>
+            <th className="num">Ask size</th>
+          </tr>
+        </thead>
+        <tbody>
+          {Array.from({ length: rows }, (_, i) => (
+            <tr key={i}>
+              <td className="num">{fmtL2Size(depth.bids[i]?.size ?? null)}</td>
+              <td className="num sizer-l2-bid">{fmtL2Price(depth.bids[i]?.price ?? null)}</td>
+              <td className="num sizer-l2-ask">{fmtL2Price(depth.asks[i]?.price ?? null)}</td>
+              <td className="num">{fmtL2Size(depth.asks[i]?.size ?? null)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="sizer-l2-note">As of {new Date(depth.timestamp).toLocaleTimeString()} — SMART-aggregated, not per-exchange.</p>
+    </div>
+  )
+}
+
 function PositionSizerModal({
   candidate,
   onClose,
@@ -2817,6 +2919,7 @@ function PositionSizerModal({
   monthlyHistory: HistoryByTicker
   netLiq: number | null
 }) {
+  const l2ByTicker = useL2Depth()
   const [qty, setQty] = useState('')
 
   useEffect(() => {
@@ -2874,6 +2977,7 @@ function PositionSizerModal({
           </button>
         </div>
         <div className="modal-body">
+          <L2DepthPanel ticker={candidate.ticker} depth={l2ByTicker[candidate.ticker]} />
           {!netLiq && (
             <p className="sizer-note">
               No live account data yet (IB Gateway stream not connected) — these stats need NetLiquidation and current
@@ -2964,6 +3068,16 @@ export default function RecommendationsView() {
   // Carlo's own mean return + Modified Sharpe, not the deterministic
   // forecastReturn tickerForecast carries).
   const [tickerSimPerf, setTickerSimPerf] = useState<Record<string, { simReturn: number | null; simSharpe: number | null }>>({})
+  // Just the simReturn half of tickerSimPerf, keyed by ticker -- what the
+  // position-sizer modal's Expected Return/Sharpe actually uses (explicit
+  // instruction, 2026-11-24: the sizer used to read tickerForecast's
+  // deterministic forecastReturn; switched to the Monte-Carlo simReturn
+  // instead, to match ib_server.py's own Sharpe-improvement entry gate --
+  // see that file's _tp_forecast_returns, which made the same switch).
+  const tickerSimReturn = useMemo(
+    () => Object.fromEntries(Object.entries(tickerSimPerf).map(([t, v]) => [t, v.simReturn])),
+    [tickerSimPerf]
+  )
   // data/output/target_portfolio.json's own longs/shorts membership (see
   // modules/portfolio_optimizer.py) per ticker -- same "own file, own
   // state, spread into each Candidate at the same points tickerForecast
@@ -3408,6 +3522,7 @@ export default function RecommendationsView() {
           !shortRunUpBlocksEntry(tickerScreener[c.ticker]?.trendR10) &&
           !reliableBeaterBlocksEntry(tickerScreener[c.ticker]?.earningsSurpriseAvg, tickerScreener[c.ticker]?.earningsTimestampStart, now) &&
           !shortGrowthBlocksEntry({ ...c, ...tickerScreener[c.ticker] }) &&
+          !biotechBlocksEntry(c.sector ?? tickerScreener[c.ticker]?.sector) &&
           !earningsBlocksEntry(tickerScreener[c.ticker]?.earningsTimestampStart, now) &&
           !lowVolBlocksEntry(tickerScreener[c.ticker]?.priceVolAnnualized) &&
           simReturnOkForShort(tickerSimPerf[c.ticker]?.simReturn)
@@ -3588,8 +3703,8 @@ export default function RecommendationsView() {
   // are a complete view of the side, not a residual. reasons/
   // hasRatingReason/_severity are CloseRow-shaped so these reuse CloseCard.
   const notStrongSections = useMemo(() => {
-    const LONG_ORDER: Record<string, number> = { 'Strong Sell': 4, Sell: 3, Hold: 2, Buy: 1 }
-    const SHORT_ORDER: Record<string, number> = { 'Strong Buy': 4, Buy: 3, Hold: 2, Sell: 1 }
+    const LONG_ORDER: Record<string, number> = { 'Strong Sell': 4, Sell: 3, Neutral: 2, Hold: 2, Buy: 1 }
+    const SHORT_ORDER: Record<string, number> = { 'Strong Buy': 4, Buy: 3, Neutral: 2, Hold: 2, Sell: 1 }
     const longs: CloseRow[] = []
     const shorts: CloseRow[] = []
     for (const { shares, c } of heldMerged) {
@@ -4320,7 +4435,7 @@ export default function RecommendationsView() {
           onClose={() => setSizerCandidate(null)}
           positions={positions}
           cashTickers={cashTickers}
-          tickerForecast={tickerForecast}
+          tickerForecast={tickerSimReturn}
           livePrices={livePrices}
           dailyHistory3mo={dailyHistory3mo}
           monthlyHistory={monthlyHistory}

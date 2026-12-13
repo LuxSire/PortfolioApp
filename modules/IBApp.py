@@ -1147,6 +1147,44 @@ class IBApp:
                         out[key] = d
                 except Exception as e:
                     logging.info(f"get_yf_statements: {symbol} {key} failed: {e}")
+            # upgradesDowngrades -- same per-firm dated grade history
+            # shape Eulerpool's own fetch_analyst_grades produces
+            # ({"date", "grading_company", "new_grade"}), feeding
+            # scoring.analyst_rank_yf's own leg of the Analyst conviction
+            # (contrarian) factor (2026-12-13) -- a genuinely second,
+            # independently-sourced grade history alongside Eulerpool's,
+            # not df_to_dict'd like the numeric statements above (its
+            # DataFrame has a DatetimeIndex and object-dtype columns, not
+            # a {rowLabel: {colKey: float}} shape at all). ToGrade is
+            # normalized to Eulerpool's own exact tier-label spelling for
+            # the ones that are just a respelling of the same tier
+            # (confirmed live across AAPL/JPM/XOM/T/NVDA/ZBIO/BAC:
+            # "Equal-Weight"/"Equal-weight" -> "Equal Weight", "In-Line"
+            # -> "In Line", "Outperformer" -> "Outperform") so one shared
+            # tier map (scoring._GRADE_TIER_SCORE) covers both sources.
+            try:
+                udg = yt.upgrades_downgrades
+                if udg is not None and not udg.empty:
+                    events = []
+                    for ts, r in udg.iterrows():
+                        grade = str(r.get("ToGrade") or "")
+                        grade = {
+                            "Equal-Weight": "Equal Weight", "Equal-weight": "Equal Weight",
+                            "In-Line": "In Line",
+                            "Outperformer": "Outperform",
+                        }.get(grade, grade)
+                        firm = r.get("Firm")
+                        if not firm or not grade:
+                            continue
+                        events.append({
+                            "date": ts.date().isoformat(),
+                            "grading_company": str(firm),
+                            "new_grade": grade,
+                        })
+                    if events:
+                        out["upgradesDowngrades"] = events
+            except Exception as e:
+                logging.info(f"get_yf_statements: {symbol} upgradesDowngrades failed: {e}")
             return symbol, out
 
         results = {}

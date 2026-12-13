@@ -149,6 +149,40 @@ XBRL_CONCEPTS = {
         "WeightedAverageNumberOfShareOutstandingBasicAndDiluted",
         "WeightedAverageNumberOfSharesOutstandingBasic",
     ],
+    # Free cash flow's two legs (modules.derive.reconcile_price_to_fcf) --
+    # both filed as POSITIVE cash-outflow/inflow magnitudes in a 10-K/10-Q's
+    # cash flow statement (confirmed live: never negative for a real
+    # capex line), unlike Eulerpool's own `capex`, which that endpoint
+    # returns already negated (see that function's own docstring).
+    "operatingCashFlow": ["NetCashProvidedByUsedInOperatingActivities"],
+    "capex": [
+        "PaymentsToAcquirePropertyPlantAndEquipment",
+        "PaymentsForCapitalExpenditures",
+    ],
+    # quickRatio/currentRatio's SEC leg (modules.derive.reconcile_liquidity)
+    # -- all three are balance-sheet instant concepts, same shape as
+    # totalAssets/stockholdersEquity above. inventory has no fallback tag
+    # (InventoryNet is filed even by issuers with zero inventory, as 0,
+    # rather than omitted -- confirmed live) and is allowed to be missing
+    # entirely for a service business with no such line at all.
+    "assetsCurrent": ["AssetsCurrent"],
+    "liabilitiesCurrent": ["LiabilitiesCurrent"],
+    "inventory": ["InventoryNet"],
+    # priceToTangibleBook's SEC leg (modules.derive.reconcile_price_to_tangible_book)
+    # -- Financials-only substitute for priceToFCF (see that factor's own
+    # comment in scoring.FACTOR_WEIGHTS): a bank's operating cash flow is
+    # dominated by loan/deposit volume, not profitability, so there's no
+    # clean FCF-family measure for it; tangible book value strips goodwill/
+    # other intangibles (frequently large for an acquisitive bank, and zero
+    # loss-absorbing capital) out of stockholdersEquity -- the valuation
+    # lens bank equity analysts actually use in place of P/FCF. Both allowed
+    # to be missing entirely (default 0, same treatment as inventory above)
+    # for a bank with no acquired goodwill/intangibles at all. JPM doesn't
+    # file IntangibleAssetsNetExcludingGoodwill at all (confirmed live,
+    # 404) -- FiniteLivedIntangibleAssetsNet is its own fallback, filed
+    # annual-only.
+    "goodwill": ["Goodwill"],
+    "intangibleAssets": ["IntangibleAssetsNetExcludingGoodwill", "FiniteLivedIntangibleAssetsNet"],
 }
 # Non-USD XBRL units, keyed by the XBRL_CONCEPTS metric name. EPS is filed
 # under "USD/shares", share counts under "shares"; everything else is
@@ -162,7 +196,10 @@ XBRL_CONCEPT_UNITS = {
 # single instant (just `end`, no `start`); every other concept here is an
 # income-statement figure reported over a start..end duration -- see
 # _annual_facts, which filters each shape differently.
-XBRL_INSTANT_CONCEPTS = {"totalAssets", "stockholdersEquity"}
+XBRL_INSTANT_CONCEPTS = {
+    "totalAssets", "stockholdersEquity", "assetsCurrent", "liabilitiesCurrent",
+    "inventory", "goodwill", "intangibleAssets",
+}
 
 # How far back to pull Form 4 filings -- bounds both the request volume
 # (a high-filing-frequency mega-cap files dozens a month) and the output
@@ -429,6 +466,43 @@ def fetch_form4(tickers, max_workers=MAX_WORKERS, lookback_days=FORM4_LOOKBACK_D
 # ---------------------------------------------------------------------- #
 #  XBRL company facts                                                     #
 # ---------------------------------------------------------------------- #
+def _tags_disagree(tag_points_list, tol=0.10):
+    """True if two of a metric's fallback tags both carry a 10-K point for
+    the SAME fiscal-year end with values differing by more than `tol`
+    relative. XBRL_CONCEPTS' fallback chains were designed for a tag
+    *migration* (one tag stops, the next picks up where it left off --
+    e.g. AAPL's own "Revenues" ends 2018-09-29 at the same value
+    "RevenueFromContractWithCustomerExcludingAssessedTax" starts at), so
+    pooling every tag's points together is safe there. It is NOT safe for
+    an issuer that files multiple tags concurrently, every period, for
+    genuinely different scopes -- confirmed live for BG (Bunge): "Revenues"
+    (~$53B/yr, includes gross commodity-trading volume) and
+    "RevenueFromContractWithCustomerExcludingAssessedTax" (~$16B/yr, the
+    narrower ASC606 figure) are both filed every single 10-K, not
+    sequentially. Pooling both corrupts annual dedup (picks whichever tag
+    filed most recently for a given end, arbitrarily) and, worse, the
+    quarterly/TTM machinery, which can end up summing quarters drawn from
+    different tags within the same TTM window. Rather than guess which
+    tag is the "real" one, a disagreement here drops the metric entirely
+    for this ticker (falls back to yfinance-only), the same
+    exclude-the-unclean-leg treatment used elsewhere in this module."""
+    by_end = {}
+    for points in tag_points_list:
+        seen = {}
+        for p in points:
+            if p.get("form") == "10-K" and p.get("val") is not None and p.get("end"):
+                seen.setdefault(p["end"], p["val"])
+        for end, val in seen.items():
+            by_end.setdefault(end, []).append(val)
+    for vals in by_end.values():
+        if len(vals) < 2:
+            continue
+        lo, hi = min(vals), max(vals)
+        if lo != 0 and abs(hi - lo) / abs(lo) > tol:
+            return True
+    return False
+
+
 def _annual_facts(concept_data, instant):
     """[{end, val, fy}, ...] oldest to newest, one entry per fiscal
     year-end, from a single XBRL concept's unit array (USD, or USD/shares
@@ -464,18 +538,190 @@ def _annual_facts(concept_data, instant):
     )
 
 
+def _quarterly_instant_facts(concept_data, keep_last=8):
+    """[{end, val}, ...] oldest->newest for an INSTANT concept (totalAssets/
+    stockholdersEquity -- see XBRL_INSTANT_CONCEPTS), from both 10-Q and
+    10-K points (unlike _annual_facts, which restricts to 10-K only) --
+    a balance sheet is reported every quarter, not just annually, so this
+    is what lets roe/roa/priceToBook's SEC leg track a quarter behind
+    instead of up to a year behind. Dedup by end date, most-recently-filed
+    wins (a prior quarter restated in a later filing)."""
+    by_end = {}
+    for point in concept_data:
+        val, end = point.get("val"), point.get("end")
+        if val is None or not end:
+            continue
+        existing = by_end.get(end)
+        if existing is None or point.get("filed", "") >= existing.get("filed", ""):
+            by_end[end] = point
+    return sorted(
+        [{"end": end, "val": p["val"]} for end, p in by_end.items()],
+        key=lambda x: x["end"],
+    )[-keep_last:]
+
+
+def _quarterly_average_facts(concept_data, keep_last=20):
+    """[{end, val}, ...] oldest->newest of DISCRETE 3-month points for a
+    concept that is a WEIGHTED AVERAGE over its period, not a summable
+    flow (dilutedShares) -- a share count can't be derived for Q4 the way
+    _quarterly_facts derives revenue/income's Q4 (fiscal-year total minus
+    the 3 preceding quarters), since quarterly share counts don't sum to
+    an annual one. Only genuine discrete-quarter (80-100 day span) points
+    are returned; Q4 is left for the caller's annual fallback. Dedup by
+    end date, most-recently-filed wins."""
+    by_end = {}
+    for point in concept_data:
+        val, end, start = point.get("val"), point.get("end"), point.get("start")
+        if val is None or not end or not start:
+            continue
+        span_days = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).days
+        if not (80 < span_days < 100):
+            continue
+        existing = by_end.get(end)
+        if existing is None or point.get("filed", "") >= existing.get("filed", ""):
+            by_end[end] = point
+    return sorted(
+        [{"end": end, "val": p["val"]} for end, p in by_end.items()],
+        key=lambda x: x["end"],
+    )[-keep_last:]
+
+
+def _quarterly_facts_cumulative(concept_data, annual, keep_last=20):
+    """[{end, val}, ...] oldest->newest of DISCRETE 3-month figures, for a
+    concept whose 10-Qs are very often filed YEAR-TO-DATE CUMULATIVE
+    (`start` fixed at the fiscal year's own start, `end` moving forward
+    each quarter: Q1 ~91 days, Q2 ~182 days, Q3 ~273 days) rather than as
+    a genuine discrete quarter the way income-statement lines almost
+    always are -- confirmed live on AAPL/JPM/XOM/T/KO's own
+    operatingCashFlow/capex (MSFT is the one exception seen so far,
+    filing BOTH a genuine discrete point and a YTD one for the same
+    quarter). _quarterly_facts' plain 80-100-day span filter finds
+    almost nothing for a YTD-only filer, and blindly trusting a stray
+    non-quarter-length match there was exactly what corrupted AAPL's own
+    operatingCashFlowTTM/JPM's own (confirmed live: AAPL read $179.7B
+    against a clean annual range of $110-145B, JPM read -$907B against
+    an already-volatile-for-a-bank annual range of -$148B to +$123B).
+
+    Genuine discrete (80-100 day) points are taken directly. YTD points
+    (100-320 day span) are grouped by their shared `start` -- i.e. the
+    same fiscal year -- sorted by `end`, and each is DIFFERENCED against
+    the PRECEDING point in that same group to recover the discrete
+    quarter. The chain is SEEDED with the fiscal year's own genuine
+    discrete Q1 point when one exists (it always should -- Q1 is
+    trivially both cumulative AND discrete, since it runs from the
+    fiscal year's own start), NOT by treating the first YTD point itself
+    as already a single quarter -- confirmed live this distinction
+    matters: AAPL never files a genuine discrete Q2/Q3, only Q1 (91
+    days) plus H1 (181) and 9-month (272) cumulative totals, so the
+    first YTD point actually on file for a fiscal year is H1 (2
+    quarters' worth), not Q1 alone; treating H1 as "the first quarter"
+    double-counted Q1's value into Q2's slot (the earlier, WRONG version
+    of this function did exactly that). When no discrete Q1 point exists
+    for a fiscal year either (XOM: confirmed live, it files NO discrete
+    quarter at all for this concept, only H1/9-month), the first YTD
+    point is left UNSPLIT (not derived at all, since there's no way to
+    know how much of it is Q1 vs Q2) -- but the chain still continues
+    from it, so Q3 = 9-month minus H1 remains exact regardless, since a
+    difference between two known cumulative totals is always correct no
+    matter what happened before the earlier one. A derived point only
+    fills an `end` date no genuine discrete point already covers. Q4 is
+    still left for the caller's annual fallback (no 10-Q, cumulative or
+    discrete, ever covers it) -- same subtraction-from-annual trick
+    _quarterly_facts uses, valid here too since operatingCashFlow/capex
+    are additive flows. Dedup by end date within each category, most-
+    recently-filed wins, before the two are merged."""
+    discrete = {}
+    cumulative_raw = {}
+    for point in concept_data:
+        val, end, start = point.get("val"), point.get("end"), point.get("start")
+        if val is None or not end or not start:
+            continue
+        span_days = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).days
+        # 10-Q only -- same TSCO-style tagging quirk _quarterly_facts guards
+        # against: a 10-K point spanning 80-100 days that lands on the
+        # fiscal year-end is never a genuine discrete Q4 (10-Ks don't file
+        # one), so it must not pre-empt the fy_end slot below.
+        if 80 < span_days < 100 and point.get("form") == "10-Q":
+            existing = discrete.get(end)
+            if existing is None or point.get("filed", "") >= existing.get("filed", ""):
+                discrete[end] = point
+        elif 100 <= span_days < 320:
+            key = (start, end)
+            existing = cumulative_raw.get(key)
+            if existing is None or point.get("filed", "") >= existing.get("filed", ""):
+                cumulative_raw[key] = point
+
+    by_start = {}
+    for (start, end), point in cumulative_raw.items():
+        by_start.setdefault(start, []).append((end, point["val"]))
+
+    discrete_q1_by_start = {}
+    for end, point in discrete.items():
+        start = point["start"]
+        existing = discrete_q1_by_start.get(start)
+        if existing is None or end < existing[0]:
+            discrete_q1_by_start[start] = (end, point["val"])
+
+    derived = {}
+    for start, points in by_start.items():
+        points.sort(key=lambda ev: ev[0])
+        seed = discrete_q1_by_start.get(start)
+        prev_val = seed[1] if seed else None
+        for end, val in points:
+            if prev_val is not None:
+                derived.setdefault(end, val - prev_val)
+            prev_val = val
+
+    quarters = {end: p["val"] for end, p in discrete.items()}
+    for end, val in derived.items():
+        quarters.setdefault(end, val)
+
+    for a in annual:
+        fy_end = a["end"]
+        if fy_end in quarters:
+            continue
+        fe = datetime.fromisoformat(fy_end)
+        preceding = sorted(
+            e for e in quarters if 0 < (fe - datetime.fromisoformat(e)).days < 320
+        )
+        if len(preceding) >= 3:
+            quarters[fy_end] = a["val"] - sum(quarters[e] for e in preceding[-3:])
+
+    ordered = sorted(({"end": e, "val": v} for e, v in quarters.items()), key=lambda x: x["end"])
+    return ordered[-keep_last:]
+
+
 def _quarterly_facts(concept_data, annual, keep_last=20):
     """[{end, val}, ...] oldest->newest of DISCRETE 3-month revenue, from a
     concept's pooled duration points. 10-Q filings carry the 3-month figure
     for Q1-Q3 directly (start..end span 80-100 days); Q4 is never in a
     10-Q, so it's derived as the fiscal-year total (from `annual`, the
     _annual_facts output) minus the three discrete quarters that end within
-    it. Dedup by end date, most-recently-filed wins. Used to rebuild a
-    trailing-quarter revenue-growth blend (see main._blend_quarterly)."""
+    it -- ONLY valid for a summable flow concept (revenue/netIncome/
+    operatingIncome); see _quarterly_average_facts for a weighted-average
+    concept like dilutedShares, where that subtraction is meaningless, and
+    _quarterly_facts_cumulative for operatingCashFlow/capex, whose 10-Qs
+    are very often filed year-to-date cumulative instead of as a genuine
+    discrete quarter the way revenue/netIncome/operatingIncome are.
+    Dedup by end date, most-recently-filed wins. Used to rebuild a
+    trailing-quarter revenue-growth blend (see main._blend_quarterly), and
+    (for netIncome/operatingIncome/revenue) to build a TTM series via
+    _ttm_facts below."""
     by_end = {}
     for point in concept_data:
         val, end, start = point.get("val"), point.get("end"), point.get("start")
         if val is None or not end or not start:
+            continue
+        # 10-Q only: Q4 is never filed as its own discrete figure (confirmed
+        # live on TSCO, whose 10-K XBRL carries a spurious point spanning
+        # 80-100 days that ends exactly on the fiscal year-end and whose
+        # value is actually the FULL YEAR total, not Q4 alone -- a filer-side
+        # tagging quirk, not a real discrete quarter). Without this guard
+        # that point passes the span filter, pre-empts the fy_end slot below,
+        # and doubles the derived TTM. A 10-Q can't carry the annual total by
+        # construction, so restricting to form=="10-Q" closes this off
+        # without touching genuine Q1-Q3 discrete points.
+        if point.get("form") != "10-Q":
             continue
         span_days = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).days
         if not (80 < span_days < 100):
@@ -498,6 +744,68 @@ def _quarterly_facts(concept_data, annual, keep_last=20):
     return ordered[-keep_last:]
 
 
+def _fill_quarterly_gaps(quarterly, quarter_days=91, max_gap_days=120):
+    """[{end, val}, ...] oldest->newest, like `quarterly` but with any
+    missing quarter -- a gap over `max_gap_days` between two consecutive
+    known quarter-ends (a skipped 10-Q, a late or non-standard filer;
+    confirmed live on CLX/ED/WLFC/FERG and 234 tickers total) -- filled
+    in with one synthetic quarter-end point per missing quarter, evenly
+    spaced across the gap, each VALUED AS THE AVERAGE OF THE TWO REAL
+    QUARTERS BOUNDING THE GAP (explicit instruction), not a linear
+    interpolation toward either side. Exists only so _ttm_facts' rolling
+    4-quarter window sums 4 quarters genuinely ~12 months apart instead
+    of silently spanning 15-18+ months across a real hole in the data --
+    the synthetic point is a flat stand-in, never real reported data."""
+    if len(quarterly) < 2:
+        return list(quarterly)
+    filled = [quarterly[0]]
+    for prev, cur in zip(quarterly, quarterly[1:]):
+        gap_days = (datetime.fromisoformat(cur["end"]) - datetime.fromisoformat(prev["end"])).days
+        missing = round(gap_days / quarter_days) - 1
+        if gap_days > max_gap_days and missing >= 1:
+            avg = (prev["val"] + cur["val"]) / 2.0
+            prev_end = datetime.fromisoformat(prev["end"])
+            for i in range(1, missing + 1):
+                synth_end = prev_end + timedelta(days=round(gap_days * i / (missing + 1)))
+                filled.append({"end": synth_end.date().isoformat(), "val": avg})
+        filled.append(cur)
+    return filled
+
+
+def _ttm_facts(quarterly, keep_last=8):
+    """[{end, val}, ...] trailing-twelve-month sums from a discrete-quarter
+    series (_quarterly_facts output, gap-filled by _fill_quarterly_gaps) --
+    one point per quarter-end where the 3 preceding quarters are also
+    present. This is what makes netIncome/operatingIncome/revenue's SEC
+    leg comparable to yfinance's own TTM returnOnEquity/returnOnAssets/
+    profitMargins/operatingMargins/trailingPS (which recompute every
+    quarter, not once a year off the last 10-K)."""
+    result = [
+        {"end": quarterly[i]["end"], "val": sum(q["val"] for q in quarterly[i - 3 : i + 1])}
+        for i in range(3, len(quarterly))
+    ]
+    return result[-keep_last:]
+
+
+# Duration concepts that are SUMMED over 4 quarters to build a TTM figure
+# (dilutedShares is a duration concept too, but a share COUNT isn't
+# additive across quarters -- its own latest discrete quarter already IS
+# the current count, see fetch_xbrl_facts_for_ticker).
+# operatingCashFlow/capex route through _quarterly_facts_cumulative, not
+# _quarterly_facts, before their TTM is built -- see that function's own
+# docstring for why: a cash-flow statement's own 10-Q figures are very
+# often filed YEAR-TO-DATE CUMULATIVE rather than as a discrete quarter,
+# and trusting _quarterly_facts' plain 80-100-day span filter there is
+# what corrupted AAPL's/JPM's own operatingCashFlowTTM the first time
+# (confirmed live: AAPL read $179.7B against a clean annual range of
+# $110-145B, JPM read -$907B against an already-volatile-for-a-bank
+# annual range of -$148B to +$123B).
+XBRL_TTM_CONCEPTS = {"revenue", "netIncome", "operatingIncome", "operatingCashFlow", "capex"}
+# Concepts routed through _quarterly_facts_cumulative instead of the
+# plain _quarterly_facts.
+XBRL_YTD_CUMULATIVE_CONCEPTS = {"operatingCashFlow", "capex"}
+
+
 def fetch_xbrl_facts_for_ticker(cik):
     """{metric: [{end, val, fy}, ...]} for every XBRL_CONCEPTS metric this
     issuer has annual (10-K) data for. Every fallback tag in a metric's
@@ -509,7 +817,16 @@ def fetch_xbrl_facts_for_ticker(cik):
     non-empty tag would silently truncate revenue at 2018 and never look
     at the newer tag carrying 2019 onward. A metric is omitted entirely
     if none of its tags have any data at all (e.g. a REIT with no
-    EarningsPerShareDiluted tag)."""
+    EarningsPerShareDiluted tag).
+
+    Also derives, per metric, whatever lets derive.reconcile_sec_fundamentals
+    track closer than once-a-year to yfinance's own TTM-based roe/roa/
+    priceToBook/profitMargins/operatingMargins/trailingPS: instant concepts
+    (totalAssets/stockholdersEquity) get a "<metric>Quarterly" series off
+    10-Q points too (_quarterly_instant_facts), XBRL_TTM_CONCEPTS get a
+    "<metric>TTM" rolling-4-quarter-sum series (_ttm_facts), and
+    dilutedShares gets "dilutedSharesQuarterly" (its own latest discrete
+    quarter, not summed -- a share count isn't additive)."""
     resp = _sec_get(XBRL_FACTS_URL.format(cik=cik))
     if resp is None:
         return {}
@@ -519,18 +836,42 @@ def fetch_xbrl_facts_for_ticker(cik):
     for metric, tags in XBRL_CONCEPTS.items():
         instant = metric in XBRL_INSTANT_CONCEPTS
         unit = XBRL_CONCEPT_UNITS.get(metric, "USD")
-        combined = []
+        tag_points_list = []
         for tag in tags:
             points = usgaap.get(tag, {}).get("units", {}).get(unit)
             if points:
-                combined.extend(points)
+                tag_points_list.append(points)
+        combined = (
+            []
+            if len(tag_points_list) > 1 and _tags_disagree(tag_points_list)
+            else [p for points in tag_points_list for p in points]
+        )
         annual = _annual_facts(combined, instant)
         if annual:
             result[metric] = annual
+        if instant:
+            quarterly_instant = _quarterly_instant_facts(combined)
+            if quarterly_instant:
+                result[metric + "Quarterly"] = quarterly_instant
+            continue
+        if metric == "dilutedShares":
+            quarterly_avg = _quarterly_average_facts(combined)
+            if quarterly_avg:
+                result["dilutedSharesQuarterly"] = quarterly_avg
+            continue
+        quarterly = (
+            _quarterly_facts_cumulative(combined, annual)
+            if metric in XBRL_YTD_CUMULATIVE_CONCEPTS
+            else _quarterly_facts(combined, annual)
+        )
+        if not quarterly:
+            continue
         if metric == "revenue":
-            quarterly = _quarterly_facts(combined, annual)
-            if quarterly:
-                result["revenueQuarterly"] = quarterly
+            result["revenueQuarterly"] = quarterly
+        if metric in XBRL_TTM_CONCEPTS:
+            ttm = _ttm_facts(_fill_quarterly_gaps(quarterly))
+            if ttm:
+                result[metric + "TTM"] = ttm
     return result
 
 

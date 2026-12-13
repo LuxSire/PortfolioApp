@@ -7,15 +7,19 @@ export interface ScoringFactor {
   // Weight [0, 1] applied to this factor for a ticker outside every
   // special sector below / a Financials-sector ticker / a Utilities-
   // sector ticker / a high-growth pre-profitability ticker
-  // (revenueGrowth > 20% AND negative current EV/EBITDA) respectively
-  // (see scoring.py's STANDARD_WEIGHTS/FINANCIALS_WEIGHTS/
-  // UTILITIES_WEIGHTS/GROWTH_WEIGHTS and is_financials_sector/
-  // is_utilities_sector/is_growth_cohort). Each column sums to 1.0
-  // across every factor.
+  // (revenueGrowth > 20% AND negative current EV/EBITDA) / a
+  // Biotechnology-sector ticker respectively (see scoring.py's
+  // STANDARD_WEIGHTS/FINANCIALS_WEIGHTS/UTILITIES_WEIGHTS/
+  // GROWTH_WEIGHTS/BIOTECH_WEIGHTS and is_financials_sector/
+  // is_utilities_sector/is_growth_cohort/is_biotech_sector). Each column
+  // sums to 1.0 across every factor. Sector checks take precedence over
+  // the growth-cohort check, so a Biotechnology ticker that also happens
+  // to match is_growth_cohort still gets BIOTECH_WEIGHTS.
   standardWeight: number
   financialsWeight: number
   utilitiesWeight: number
   growthWeight: number
+  biotechWeight: number
   // Spearman rank IC between this factor's rank and the ticker's ACTUAL
   // forward return, pooled across every archived weekly backtest snapshot
   // (modules.backtest.factor_rank_ic) -- positive means "ranked better ->
@@ -23,11 +27,16 @@ export interface ScoringFactor {
   // enough observations yet (e.g. right after a new factor is added).
   ic: number | null
   // One-sample t-test on ic's own per-week tail-weighted values (same
-  // method as icMonthly's own `t` below, just at the 1-week hold) --
-  // |t| >= ~2 is the usual bar for "probably not noise."
+  // method as icMonthly's own `t` below, just at the 1-week hold).
+  // ScoringFormulaTable.tsx highlights |t| >= 1.5 (IC_T_HIGHLIGHT,
+  // deliberately below the textbook |t| >= 2 -- explicit instruction,
+  // 2026-12-04, after discussing that 2 reads as more confirmatory than
+  // this small, autocorrelated, multiple-comparison-heavy weekly sample
+  // actually supports either way) as "worth a second look," not a hard
+  // significance claim.
   icT: number | null
   icObservations: number | null
-  // Same Spearman rank IC, broken down per scoring model (the same four
+  // Same Spearman rank IC, broken down per scoring model (the same five
   // columns as the weights above) instead of pooled across all of them --
   // a factor can read fine overall while being dead, or much stronger,
   // inside just one sector's own weight column.
@@ -38,8 +47,8 @@ export interface ScoringFactor {
   // raw pairs across weeks instead (see that function's own docstring
   // for why: pooling can get contaminated by a week-level common factor
   // that within-week averaging avoids). `t` is a one-sample t-test on
-  // the per-week IC values; |t| >= ~2 is the usual bar for "probably not
-  // noise." icObservations here counts WEEKS with enough data, not
+  // the per-week IC values; see icT's own comment above on the
+  // |t| >= 1.5 highlight bar. icObservations here counts WEEKS with enough data, not
   // tickers -- shrinks for the most recent weeks (no full month of
   // subsequent trading yet) and grows as the archive accumulates.
   icMonthly: { ic: number | null; t: number | null; icObservations: number | null }

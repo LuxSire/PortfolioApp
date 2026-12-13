@@ -170,11 +170,93 @@ def eps_volatility_from_statements(stmts):
     return eps_volatility([v for _, v in sorted(row.items())])
 
 
+def _blended_baseline(period):
+    # yfinance only exposes fixed snapshots (7/30/60/90 daysAgo), no
+    # arbitrary lookback -- blend 30d and 7d 50/50 as a stand-in for a
+    # shorter, ~18.5-day-average baseline instead of the raw 30-day one.
+    d30 = (period or {}).get("30daysAgo")
+    d7 = (period or {}).get("7daysAgo")
+    if d30 is None and d7 is None:
+        return None
+    if d30 is None:
+        return d7
+    if d7 is None:
+        return d30
+    return (d30 + d7) / 2.0
+
+
 def eps_revisions_from_statements(stmts):
     et = (stmts or {}).get("epsTrend") or {}
-    r0 = eps_revision((et.get("0y") or {}).get("current"), (et.get("0y") or {}).get("30daysAgo"))
-    r1 = eps_revision((et.get("+1y") or {}).get("current"), (et.get("+1y") or {}).get("30daysAgo"))
+    period0 = et.get("0y") or {}
+    period1 = et.get("+1y") or {}
+    r0 = eps_revision(period0.get("current"), _blended_baseline(period0))
+    r1 = eps_revision(period1.get("current"), _blended_baseline(period1))
     return r0, r1
+
+
+# A SECOND, independent estimate-revision trend alongside epsRevision0y/1y
+# above -- same idea (how much has the consensus EPS estimate moved
+# recently), different data source (Eulerpool's get_estimates instead of
+# yfinance's get_eps_trend()), feeding eps_trend_rank's own blend (see
+# modules.scoring.eps_trend_rank). Explicit instruction, 2026-12-10: 25
+# days, not yfinance's fixed 30 -- Eulerpool has no built-in prior-
+# snapshot field at all (unlike yfinance), so this project has to pick its
+# own lookback and build the history itself (see modules.eulerpool.
+# archive_forward_eps_snapshot/FORWARD_EPS_HISTORY_FILE). +/-5 days
+# tolerance on which archived entry counts as "the ~25-days-ago snapshot"
+# -- a daily cron won't land on exactly day 25 every time, and a slightly
+# off baseline is still a far better revision read than none.
+EULER_EPS_REVISION_LOOKBACK_DAYS = 25
+EULER_EPS_REVISION_TOLERANCE_DAYS = 5
+
+
+def eulerpool_eps_revisions_from_history(entries, today=None):
+    """entries: this ticker's own list from FORWARD_EPS_HISTORY_FILE,
+    [{"date": "YYYY-MM-DD", "fwdEps0y": ..., "fwdEps1y": ...}, ...] in any
+    order. Returns (rev0y, rev1y), each eps_revision(today's value,
+    ~LOOKBACK_DAYS-ago value) -- None for either slot without a current
+    value, or without an archived entry inside the tolerance window to
+    diff against yet (the common case for the first
+    EULER_EPS_REVISION_LOOKBACK_DAYS - TOLERANCE_DAYS of this feature's
+    own life, before enough history has accumulated)."""
+    if not entries:
+        return None, None
+    today = today or date.today()
+    current = max(entries, key=lambda e: e.get("date", ""))
+    target = today - timedelta(days=EULER_EPS_REVISION_LOOKBACK_DAYS)
+
+    baseline = None
+    best_diff = None
+    for entry in entries:
+        if entry is current:
+            continue
+        try:
+            entry_date = date.fromisoformat(entry["date"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        diff = abs((entry_date - target).days)
+        if diff <= EULER_EPS_REVISION_TOLERANCE_DAYS and (best_diff is None or diff < best_diff):
+            best_diff, baseline = diff, entry
+    if baseline is None:
+        return None, None
+
+    rev0y = eps_revision(current.get("fwdEps0y"), baseline.get("fwdEps0y"))
+    rev1y = eps_revision(current.get("fwdEps1y"), baseline.get("fwdEps1y"))
+    return rev0y, rev1y
+
+
+def reconcile_eulerpool_eps_revision(data, forward_eps_history, today=None):
+    """Mutates `data` in place: stamps eulerEpsRevision0y/eulerEpsRevision1y
+    from `forward_eps_history` (loaded FORWARD_EPS_HISTORY_FILE) via
+    eulerpool_eps_revisions_from_history above. A ticker missing from
+    forward_eps_history, or without a usable baseline entry yet, gets None
+    for both -- eps_trend_rank's own blend treats that exactly like a
+    ticker yfinance has no estimate-revision history for either."""
+    forward_eps_history = forward_eps_history or {}
+    for symbol, d in data.items():
+        rev0y, rev1y = eulerpool_eps_revisions_from_history(forward_eps_history.get(symbol), today)
+        d["eulerEpsRevision0y"] = rev0y
+        d["eulerEpsRevision1y"] = rev1y
 
 
 # Actually-reported quarters averaged into earningsSurpriseAvg -- enough
@@ -364,7 +446,15 @@ _INFO_PASSTHROUGH = {
     "revenueGrowth": "revenueGrowth",
     "earningsGrowth": "earningsGrowth",
     "returnOnEquity": "returnOnEquity",
+    "returnOnAssets": "returnOnAssets",
     "profitMargins": "profitMargins",
+    "priceToBook": "priceToBook",
+    # EBITDA margin -- D&A-neutral, unlike operatingMargins/grossMargins,
+    # so it reads differently for capital-intensive names where D&A
+    # swings operating margin for reasons unrelated to core
+    # profitability. Folded into margin_rank as a 4th equal-weighted
+    # component (see that function), explicit instruction 2026-12-12.
+    "ebitdaMargins": "ebitdaMargins",
     "enterpriseToEbitda": "enterpriseToEbitda",
     "beta": "beta",
     "recommendationKey": "recommendationKey",
@@ -387,6 +477,13 @@ def build_screen_row(info, stmts):
     row["price"] = price
 
     market_cap, fcf = info.get("marketCap"), info.get("freeCashflow")
+    # Kept on the row (not just folded into priceToFCF here) so
+    # reconcile_price_to_fcf can blend this yfinance leg with SEC/
+    # Eulerpool's own freeCashflow legs later and recompute priceToFCF
+    # from the blended figure, the same two-step shape
+    # reconcile_sec_fundamentals already uses for priceToBook.
+    row["marketCap"] = market_cap
+    row["freeCashflow"] = fcf
     row["priceToFCF"] = market_cap / fcf if market_cap and fcf else None
 
     trailing_pe = info.get("trailingPE")
@@ -906,6 +1003,22 @@ def reconcile_forward_eps(data, eulerpool_forward_eps, eulerpool_revenue_actuals
 
         if row.get("fwdEps1y") is not None:
             row["forwardEps"] = row["fwdEps1y"]
+            # forwardPE recomputed from the just-blended forwardEps -- explicit
+            # bug fix: forwardPE was left as yfinance's own raw .info passthrough
+            # (set earlier at build_screen_row time) even after forwardEps above
+            # got reconciled with Eulerpool, so the two silently drifted apart --
+            # pe_rank/effective_forward_pe (and therefore peg_rank, which reads
+            # effective_forward_pe) stayed yfinance-only while euler_peg and
+            # modules.simulations were already on the blended number. The only
+            # place this recompute used to happen was reconcile_reit_ffo's own
+            # REIT-only forwardPE line below, which both ran too late (REITs now
+            # fully excluded from the universe, so that path is dead for every
+            # active ticker) and too narrowly (every OTHER ticker never got it at
+            # all). Universe-wide here instead, same price/forwardEps formula,
+            # right after the blend that forwardPE is supposed to track.
+            price = to_float(row.get("price"))
+            if price and row["forwardEps"] > 0:
+                row["forwardPE"] = round(price / row["forwardEps"], 2)
         # epsCurrentYear gets the SAME treatment as forwardEps above, via
         # the blended fwdEps0y instead of fwdEps1y -- explicit bug fix:
         # epsCurrentYear used to stay on yfinance's raw, unreconciled value
@@ -1001,7 +1114,13 @@ def reconcile_reit_ffo(data, ffo_history, only_existing=False):
     """Mutates `data` in place for every equity REIT with FFO history (see above):
       forwardEps / epsCurrentYear / fwdEps0y/1y/2y  += latest-FY D&A per share
           (forward FFO/share = the blended forward EPS plus depreciation per share)
-      forwardPE   = price / forwardEps (when positive)
+      forwardPE   = price / forwardEps (when positive) -- a SECOND recompute,
+          not the only one: reconcile_forward_eps above already recomputes
+          forwardPE universally right after its own Eulerpool blend, but the
+          D&A add-back here changes forwardEps again for a REIT specifically,
+          so forwardPE has to be refreshed a second time to stay consistent
+          with it. Currently dead in practice -- Real Estate is fully excluded
+          from the universe -- kept in case that ever changes.
       trailingEps = latest FY FFO/share, trailingPE = price / it
       earningsGrowth = FFO/share growth, latest FY vs the one before (clamped)
       epsVolatility  = eps_volatility of the FFO/share series
@@ -1047,6 +1166,418 @@ def reconcile_reit_ffo(data, ffo_history, only_existing=False):
             put(row, "epsVolatility", round(vol, 6))
         row["earningsBasis"] = "FFO"
         row["ffoPerShare"] = round(ttm, 4)
+
+
+def _freshest(*candidates):
+    """None-safe: among non-None {end, val} points, the one with the
+    latest `end` -- a quarterly/TTM series isn't trusted blindly over the
+    annual one, since some issuers (JPM's own `revenue`, confirmed live:
+    its 10-Qs report revenue cumulatively/YTD rather than as a discrete
+    3-month figure, so modules.sec_edgar._quarterly_facts' 80-100-day
+    span filter finds almost nothing recent) leave the quarterly/TTM
+    series stuck years stale while the annual series stays current.
+    Picking by actual freshness rather than by series name is what a
+    correct TTM is building toward in the first place, so this guard IS
+    the point, not just a safety net. Shared by reconcile_sec_fundamentals
+    and reconcile_price_to_fcf below."""
+    points = [c for c in candidates if c]
+    return max(points, key=lambda c: c["end"]) if points else None
+
+
+def _euler_latest_actual_income(entries):
+    """Most recent non-estimate entry from get_income_statement's own
+    history -- its raw list ends with several years of forward estimates
+    (period strings suffixed "e", e.g. "2031-09-30e"), which would
+    otherwise look like "the latest annual figure" to a naive [-1]."""
+    for entry in reversed(entries or []):
+        period = str(entry.get("period") or "")
+        if period and not period.endswith("e"):
+            return entry
+    return None
+
+
+def reconcile_sec_fundamentals(data, xbrl, euler_income=None):
+    """Mutates `data` in place: blends returnOnEquity, returnOnAssets,
+    priceToBook, profitMargins, operatingMargins, and trailingPS 50/50
+    with SEC XBRL's own filed netIncome/totalAssets/stockholdersEquity/
+    dilutedShares/revenue/operatingIncome (modules.sec_edgar.XBRL_CONCEPTS
+    -- already fetched for revenueGrowth/earningsGrowth/epsVolatility
+    reconciliation above, not previously read for these six ratios).
+
+    profitMargins/operatingMargins/trailingPS are handled separately,
+    below the first three -- a NEGATIVE margin is a real, meaningful
+    signal (the company actually lost money), not a distress-artifact
+    division the way negative equity/assets is for roe/roa/priceToBook,
+    so there's no positive-only gate on those three: they're averaged
+    whenever both legs are present and revenue is positive (the only
+    thing that would make the ratio itself undefined), then clamped with
+    clamp_margin the same way the yfinance leg already was at
+    build_screen_row time, so one extreme outlier still can't dominate
+    margin_rank's own ranking either way.
+
+    An Eulerpool-sourced version of returnOnEquity/returnOnAssets/
+    priceToBook was scoped and DROPPED (2026-12-12): Eulerpool's own
+    /equity/balancesheet endpoint is badly stale for mainstream names
+    (confirmed live -- PG's latest entry on file was 2009, MSFT's 2020,
+    T's 2015), so blending it in would have silently dragged a current
+    yfinance figure toward a years-old one. SEC XBRL doesn't have that
+    problem: it's the company's own filed balance sheet, already current
+    to the latest 10-K/10-Q this project has on file for ~95% of the
+    universe.
+
+    profitMargins/operatingMargins don't need the balance sheet at all
+    (just revenue/netIncome/ebit, off the INCOME statement), so that
+    staleness problem doesn't apply to them -- Eulerpool's own /equity/
+    incomestatement endpoint (modules.eulerpool.get_income_statement/
+    fetch_income_statements) is confirmed live current (AAPL's own
+    latest actual period is 2026-09-30, matching SEC's own latest 10-K
+    exactly: both read $478.834B revenue), so it gets blended in as a
+    THIRD leg here (2026-12-13), via the optional `euler_income` dict
+    ({ticker: [{period, revenue, ebit, netIncome, ...}, ...]} straight
+    off fetch_income_statements, in MILLIONS of USD -- get_income_
+    statement's own raw history ends with several years of period
+    strings suffixed "e" for forward estimates, e.g. "2031-09-30e",
+    filtered out by _euler_latest_actual_income rather than naively
+    taking [-1]). Financial Services is excluded from this leg
+    specifically -- confirmed live, Eulerpool's generic income-statement
+    template doesn't map cleanly onto a bank's own structure (JPM's own
+    entry reads netIncome/revenue = 20.4%, far off its real ~35% net
+    margin on the revenue basis banks actually report against), the same
+    reasoning reconcile_price_to_fcf already excludes Financial Services
+    for.
+
+    Each of the three ratios needs its own pair of series to share the
+    same `end` (fiscal period end) date before they're combined -- a tag
+    migration mid-series (the same reason XBRL_CONCEPTS falls back
+    across multiple tag names per metric) can leave one series one entry
+    longer or shorter than another, so matching on the latest shared
+    `end` rather than just taking `[-1]` off each independently avoids
+    quietly dividing one fiscal year's net income by a different year's
+    equity.
+
+    Negative or zero equity/assets is financial distress, not "low"
+    performance -- same ROE_CAP/ROA_CAP reasoning modules.scoring already
+    applies to the yfinance leg. A distressed or missing SEC-derived
+    reading is therefore treated as UNAVAILABLE, never averaged in: a
+    clean positive yfinance value stays untouched rather than getting
+    dragged toward a meaningless negative-equity ratio, and vice versa
+    when the SEC leg is clean but yfinance's own is the distressed one.
+    Only two genuinely clean (positive) readings ever get averaged.
+
+    Uses whichever of the quarterly/TTM series (modules.sec_edgar's
+    fetch_xbrl_facts_for_ticker: "<metric>Quarterly" for instant concepts,
+    "<metric>TTM" for netIncome/operatingIncome/revenue, and
+    dilutedSharesQuarterly) or the plain once-a-year "<metric>" series is
+    actually MORE RECENT (_freshest, by `end` date), not just preferring
+    quarterly/TTM blindly -- some issuers' quarterly series goes stale
+    even while annual stays current (JPM's own `revenue`: its 10-Qs
+    report revenue cumulatively/YTD, not as a discrete 3-month figure, so
+    the quarterly series silently stalls years back; confirmed live).
+    Without the quarterly/TTM series at all, netIncome/totalAssets/
+    stockholdersEquity/etc. would only ever reflect the LAST 10-K -- up to
+    ~12 months stale against yfinance's own returnOnEquity/returnOnAssets/
+    profitMargins/operatingMargins/trailingPS, which are all TTM and
+    recompute every quarter; with it (and the freshness guard), this
+    tracks within one quarter instead, for every issuer where it's safe."""
+    for ticker, row in data.items():
+        xe = xbrl.get(ticker) or {}
+        ni = _freshest((xe.get("netIncomeTTM") or [None])[-1], (xe.get("netIncome") or [None])[-1])
+        assets = _freshest((xe.get("totalAssetsQuarterly") or [None])[-1], (xe.get("totalAssets") or [None])[-1])
+        equity = _freshest((xe.get("stockholdersEquityQuarterly") or [None])[-1], (xe.get("stockholdersEquity") or [None])[-1])
+        shares = _freshest((xe.get("dilutedSharesQuarterly") or [None])[-1], (xe.get("dilutedShares") or [None])[-1])
+
+        sec_roe = None
+        if ni and equity and ni.get("end") == equity.get("end") and equity.get("val", 0) > 0:
+            sec_roe = ni["val"] / equity["val"]
+
+        sec_roa = None
+        if ni and assets and ni.get("end") == assets.get("end") and assets.get("val", 0) > 0:
+            sec_roa = ni["val"] / assets["val"]
+
+        sec_book_value_per_share = None
+        if (
+            equity and shares
+            and equity.get("end") == shares.get("end")
+            and equity.get("val", 0) > 0
+            and shares.get("val", 0) > 0
+        ):
+            sec_book_value_per_share = equity["val"] / shares["val"]
+
+        yf_roe = to_float(row.get("returnOnEquity"))
+        if sec_roe is not None and sec_roe > 0:
+            row["returnOnEquity"] = round((yf_roe + sec_roe) / 2, 6) if yf_roe is not None and yf_roe > 0 else round(sec_roe, 6)
+
+        yf_roa = to_float(row.get("returnOnAssets"))
+        if sec_roa is not None and sec_roa > 0:
+            row["returnOnAssets"] = round((yf_roa + sec_roa) / 2, 6) if yf_roa is not None and yf_roa > 0 else round(sec_roa, 6)
+
+        price = to_float(row.get("price"))
+        sec_ptb = price / sec_book_value_per_share if sec_book_value_per_share and price else None
+        yf_ptb = to_float(row.get("priceToBook"))
+        if sec_ptb is not None and sec_ptb > 0:
+            row["priceToBook"] = round((yf_ptb + sec_ptb) / 2, 6) if yf_ptb is not None and yf_ptb > 0 else round(sec_ptb, 6)
+
+        revenue = _freshest((xe.get("revenueTTM") or [None])[-1], (xe.get("revenue") or [None])[-1])
+        op_income = _freshest((xe.get("operatingIncomeTTM") or [None])[-1], (xe.get("operatingIncome") or [None])[-1])
+
+        sec_profit_margin = None
+        if revenue and ni and revenue.get("end") == ni.get("end") and revenue.get("val", 0) > 0:
+            sec_profit_margin = ni["val"] / revenue["val"]
+
+        sec_operating_margin = None
+        if revenue and op_income and revenue.get("end") == op_income.get("end") and revenue.get("val", 0) > 0:
+            sec_operating_margin = op_income["val"] / revenue["val"]
+
+        sec_trailing_ps = None
+        if (
+            revenue and shares
+            and revenue.get("end") == shares.get("end")
+            and revenue.get("val", 0) > 0 and shares.get("val", 0) > 0 and price
+        ):
+            sec_trailing_ps = price / (revenue["val"] / shares["val"])
+
+        euler_profit_margin = euler_operating_margin = None
+        if euler_income is not None and get_sector_group(row.get("sector")) != "Financial Services":
+            euler_entry = _euler_latest_actual_income(euler_income.get(ticker))
+            if euler_entry:
+                euler_revenue = euler_entry.get("revenue")
+                euler_ni = euler_entry.get("netIncome")
+                euler_ebit = euler_entry.get("ebit")
+                if euler_revenue and euler_revenue > 0:
+                    if euler_ni is not None:
+                        euler_profit_margin = euler_ni / euler_revenue
+                    if euler_ebit is not None:
+                        euler_operating_margin = euler_ebit / euler_revenue
+
+        yf_pm = to_float(row.get("profitMargins"))
+        pm_legs = [v for v in (yf_pm, sec_profit_margin, euler_profit_margin) if v is not None]
+        if pm_legs:
+            row["profitMargins"] = round(clamp_margin(sum(pm_legs) / len(pm_legs)), 6)
+
+        yf_om = to_float(row.get("operatingMargins"))
+        om_legs = [v for v in (yf_om, sec_operating_margin, euler_operating_margin) if v is not None]
+        if om_legs:
+            row["operatingMargins"] = round(clamp_margin(sum(om_legs) / len(om_legs)), 6)
+
+        yf_ps = to_float(row.get("trailingPS"))
+        if sec_trailing_ps is not None and sec_trailing_ps > 0:
+            row["trailingPS"] = (
+                round((yf_ps + sec_trailing_ps) / 2, 6) if yf_ps is not None and yf_ps > 0 else round(sec_trailing_ps, 6)
+            )
+
+
+def reconcile_liquidity(data, xbrl):
+    """Mutates `data` in place: blends quickRatio/currentRatio 50/50 with
+    SEC XBRL's own filed assetsCurrent/liabilitiesCurrent/inventory
+    (modules.sec_edgar.XBRL_CONCEPTS, 2026-12-13) -- the same balance-
+    sheet-instant-concept shape totalAssets/stockholdersEquity already
+    use above (quarterly via _quarterly_instant_facts when available,
+    annual otherwise, freshest wins via `_freshest`).
+
+    An Eulerpool-sourced version was considered and rejected for the same
+    reason roe/roa/priceToBook/debt already exclude it: these ratios need
+    the balance sheet, and Eulerpool's own /equity/balancesheet endpoint
+    is confirmed stale by years for mainstream names (PG's latest entry
+    on file was 2009, MSFT's 2020) -- see [[Eulerpool balance sheet is
+    stale]]. SEC XBRL doesn't have that problem.
+
+    currentRatio = assetsCurrent / liabilitiesCurrent. quickRatio =
+    (assetsCurrent - inventory) / liabilitiesCurrent -- the standard
+    approximation when cash/receivables/short-term-investments aren't
+    separately broken out in what this project reads; `inventory`
+    defaults to 0 when missing (a service business with no inventory
+    line at all, not a data gap -- InventoryNet is filed as a literal 0
+    by issuers that do carry the tag, confirmed live, rather than omitted,
+    so a missing tag means "no line exists," not "unknown amount").
+
+    A non-positive liabilitiesCurrent makes both ratios undefined (same
+    distress-carve-out treatment as roe/roa/priceToBook's negative-equity
+    guard above) and is excluded from the blend entirely rather than
+    averaged in."""
+    for ticker, row in data.items():
+        xe = xbrl.get(ticker) or {}
+        assets_c = _freshest((xe.get("assetsCurrentQuarterly") or [None])[-1], (xe.get("assetsCurrent") or [None])[-1])
+        liab_c = _freshest((xe.get("liabilitiesCurrentQuarterly") or [None])[-1], (xe.get("liabilitiesCurrent") or [None])[-1])
+        inv = _freshest((xe.get("inventoryQuarterly") or [None])[-1], (xe.get("inventory") or [None])[-1])
+
+        sec_current_ratio = sec_quick_ratio = None
+        if assets_c and liab_c and assets_c.get("end") == liab_c.get("end") and liab_c.get("val", 0) > 0:
+            sec_current_ratio = assets_c["val"] / liab_c["val"]
+            inv_val = inv["val"] if inv and inv.get("end") == assets_c.get("end") else 0
+            sec_quick_ratio = (assets_c["val"] - inv_val) / liab_c["val"]
+
+        yf_current = to_float(row.get("currentRatio"))
+        if sec_current_ratio is not None and sec_current_ratio > 0:
+            row["currentRatio"] = (
+                round((yf_current + sec_current_ratio) / 2, 6)
+                if yf_current is not None and yf_current > 0
+                else round(sec_current_ratio, 6)
+            )
+
+        yf_quick = to_float(row.get("quickRatio"))
+        if sec_quick_ratio is not None and sec_quick_ratio > 0:
+            row["quickRatio"] = (
+                round((yf_quick + sec_quick_ratio) / 2, 6)
+                if yf_quick is not None and yf_quick > 0
+                else round(sec_quick_ratio, 6)
+            )
+
+
+# Eulerpool's own cashflow-statement endpoint files its figures in
+# MILLIONS of USD, not raw dollars like yfinance/SEC -- confirmed live,
+# AAPL's own netOperatingCashFlow=111482 can only be $111.482B, not
+# $111,482. Needed to put Eulerpool's `fcf` on the same scale as the
+# yfinance/SEC legs before averaging them together.
+EULER_CASHFLOW_UNIT_SCALE = 1_000_000
+
+
+def reconcile_price_to_fcf(data, euler_cashflow=None):
+    """Mutates `data` in place: blends freeCashflow (and the priceToFCF
+    it drives, via row['marketCap'] -- see build_screen_row) across TWO
+    independent sources.
+
+    - yfinance's own `.info` freeCashflow (TTM), read off row['freeCashflow']
+      (build_screen_row kept it on the row specifically so this function
+      could blend it, rather than only ever seeing the already-computed
+      priceToFCF ratio).
+    - Eulerpool's own annual cashflow-statement `fcf` field (modules.
+      eulerpool.get_cashflow_statement/fetch_cashflow_statements) --
+      confirmed live NOT stale the way its balance sheet is (see
+      reconcile_sec_fundamentals' own docstring for that finding): AAPL/
+      MSFT/NVDA/JPM/etc. all current to the latest fiscal year. Given
+      directly as `fcf` rather than built from separate ocf/capex legs --
+      Eulerpool's own `capex` there comes back already negated, so
+      ocf + capex = fcf is how Eulerpool computes it internally too.
+
+    A third leg -- SEC XBRL's own filed operatingCashFlow TTM minus capex
+    TTM -- was tried and dropped, 2026-12-13: live comparison across
+    AAPL/MSFT/JPM/T showed it was the least trustworthy of the three.
+    AAPL's SEC-derived FCF ($136B) ran well above yfinance's and
+    Eulerpool's own agreeing figures (~$106B/$99B); T's own capex tag was
+    stuck on a 2017 filing with nothing newer under either fallback tag,
+    so the SEC leg silently went missing for a name as large as AT&T; and
+    getting there at all needed a full YTD-cumulative-to-discrete
+    differencing pass (modules.sec_edgar._quarterly_facts_cumulative) to
+    work around cash-flow 10-Qs very often being filed cumulative rather
+    than as a discrete 3-month figure -- a lot of fragile machinery for
+    a leg that, even once correct on its own terms, still disagreed with
+    the other two more than they disagreed with each other. yfinance and
+    Eulerpool alone cover every ticker Eulerpool has data for, and fall
+    back to yfinance alone otherwise.
+
+    This is also what every HISTORICAL (backtest) week uses: Eulerpool's
+    cashflow statement has no point-in-time archive (fetch_cashflow_
+    statements always overwrites with today's snapshot, like
+    fetch_fair_values) -- there's no "Eulerpool as of 2026-06-01" to
+    replay, so a backtest week only ever sees its own already-time-
+    stamped yfinance figure, unblended.
+
+    A negative free cash flow is a real, meaningful signal (genuine cash
+    burn), same treatment profitMargins/operatingMargins already get
+    above -- no positive-only distress gate here.
+
+    Financial Services is skipped entirely (same exclusion reconcile_
+    revenue_growth already applies to its own SEC-quarterly leg, above):
+    "operating cash flow" for a bank is dominated by loan origination/
+    deposit swings, not a cash-generation signal comparable to a normal
+    operating company's -- confirmed live, JPM's own Eulerpool OCF came
+    back a deeply negative -$84B TTM with no capex figure to offset it,
+    so this blend would otherwise score JPM as if it were burning cash at
+    an enormous rate rather than leaving it unrated. Explicitly cleared
+    to None rather than left at whatever build_screen_row's own yfinance-
+    only ratio happened to be, since that raw figure isn't meaningful for
+    a bank either."""
+    euler_cashflow = euler_cashflow or {}
+    for ticker, row in data.items():
+        if get_sector_group(row.get("sector")) == "Financial Services":
+            row["priceToFCF"] = None
+            continue
+        yf_fcf = to_float(row.get("freeCashflow"))
+
+        euler_entries = euler_cashflow.get(ticker) or []
+        euler_fcf = None
+        if euler_entries:
+            raw = euler_entries[-1].get("fcf")
+            if raw is not None:
+                euler_fcf = raw * EULER_CASHFLOW_UNIT_SCALE
+
+        legs = [v for v in (yf_fcf, euler_fcf) if v is not None]
+        if not legs:
+            continue
+        blended_fcf = sum(legs) / len(legs)
+
+        market_cap = to_float(row.get("marketCap"))
+        row["priceToFCF"] = round(market_cap / blended_fcf, 6) if market_cap and blended_fcf else None
+
+
+def reconcile_price_to_tangible_book(data, xbrl):
+    """Mutates `data` in place: adds row['priceToTangibleBook'] =
+    marketCap / tangibleBookValue, where tangibleBookValue = equity -
+    goodwill - intangibleAssets. `equity` itself is a TWO-way blend
+    (yfinance's own `bookValue` per-share .info field x `sharesOutstanding`,
+    averaged with SEC XBRL's filed `stockholdersEquity` when both are
+    present -- same pattern reconcile_sec_fundamentals already uses for
+    `priceToBook` just above) -- NOT SEC-only: yfinance's own equity
+    figure is real and usable, it's only goodwill/intangibleAssets
+    themselves (no such breakout in yfinance's `.info`) that are SEC-only
+    (modules.sec_edgar.XBRL_CONCEPTS, 2026-12-13).
+
+    Financial-Services-only -- this is the substitute for priceToFCF that
+    factor's own scoring.FACTOR_WEIGHTS comment points to: a bank's
+    operating cash flow is dominated by loan origination/deposit swings,
+    not profitability (confirmed live, JPM's Eulerpool OCF came back
+    -$84B TTM), so there's no clean FCF-family measure for the sector at
+    all -- not a data gap to patch, a conceptual mismatch (see that
+    factor's docstring). Tangible book value is what bank equity analysts
+    use instead: regular stockholdersEquity can include a large goodwill
+    balance from past M&A that provides zero loss-absorbing capital and
+    can be impaired overnight, so stripping it (and other intangibles)
+    out gives a valuation lens distinct from both priceToBook (keeps
+    goodwill in) and pe (an earnings lens, not a balance-sheet one).
+    Every other sector keeps this weighted at 0 (see FACTOR_WEIGHTS) so
+    there's no reason to compute it for them.
+
+    goodwill/intangibleAssets default to 0 when missing entirely for the
+    matched period -- a bank with no acquired goodwill/intangibles at
+    all, not a data gap, same treatment inventory gets in
+    reconcile_liquidity above. Confirmed live: JPM doesn't file
+    IntangibleAssetsNetExcludingGoodwill at all (404) -- its own
+    FiniteLivedIntangibleAssetsNet fallback is filed annual-only, so it
+    very often won't match the (quarterly) equity/goodwill period and
+    falls back to 0 too; small relative to equity (JPM's $1.3B vs. a
+    $372B equity base), tolerable noise rather than a reason to skip the
+    leg. A non-positive tangible book value (heavily goodwill-impaired or
+    distressed bank) makes the ratio meaningless and is left unset rather
+    than producing a nonsensical negative multiple -- same "undefined,
+    not forced negative" treatment reconcile_liquidity gives a
+    non-positive liabilitiesCurrent."""
+    for ticker, row in data.items():
+        if get_sector_group(row.get("sector")) != "Financial Services":
+            continue
+        xe = xbrl.get(ticker) or {}
+        sec_equity = _freshest((xe.get("stockholdersEquityQuarterly") or [None])[-1], (xe.get("stockholdersEquity") or [None])[-1])
+
+        yf_book_value = to_float(row.get("bookValue"))
+        yf_shares = to_float(row.get("sharesOutstanding"))
+        yf_equity = yf_book_value * yf_shares if yf_book_value and yf_shares else None
+
+        equity_legs = [v for v in (yf_equity, sec_equity["val"] if sec_equity else None) if v is not None and v > 0]
+        if not equity_legs:
+            continue
+        equity_val = sum(equity_legs) / len(equity_legs)
+        equity_end = sec_equity.get("end") if sec_equity else None
+
+        goodwill = _freshest((xe.get("goodwillQuarterly") or [None])[-1], (xe.get("goodwill") or [None])[-1])
+        intangibles = _freshest((xe.get("intangibleAssetsQuarterly") or [None])[-1], (xe.get("intangibleAssets") or [None])[-1])
+        goodwill_val = goodwill["val"] if goodwill and goodwill.get("end") == equity_end else 0
+        intangible_val = intangibles["val"] if intangibles and intangibles.get("end") == equity_end else 0
+
+        tangible_book = equity_val - goodwill_val - intangible_val
+        if tangible_book <= 0:
+            continue
+        market_cap = to_float(row.get("marketCap"))
+        if market_cap:
+            row["priceToTangibleBook"] = round(market_cap / tangible_book, 6)
 
 
 def reconcile_peg_ratio(data):
@@ -1135,7 +1666,25 @@ SEC_OUTLIER_REFERENCE_YEARS = 5
 TTM_EPS_EPSILON = 1e-6
 
 
-def reconcile_trailing_eps(data, raw_stmts, xbrl=None):
+def _euler_trailing_eps(entries):
+    """Trailing-4-quarter diluted EPS sum from Eulerpool's own quarterly
+    income statement (modules.eulerpool.get_income_statement_quarterly/
+    fetch_income_statement_quarterly), using only genuine (non-estimate)
+    periods -- `period` strings ending "e" are forward estimates (its own
+    `quarter_period`, e.g. "2028 Q4", does NOT carry that marker, so
+    `period` is the one to filter on). None when fewer than 4 actual
+    quarters are on file, or any of the most recent 4 is missing
+    diluted_eps."""
+    actual = [e for e in (entries or []) if e.get("period") and not str(e["period"]).endswith("e")]
+    if len(actual) < 4:
+        return None
+    last4 = actual[-4:]
+    if any(e.get("diluted_eps") is None for e in last4):
+        return None
+    return sum(e["diluted_eps"] for e in last4)
+
+
+def reconcile_trailing_eps(data, raw_stmts, xbrl=None, euler_income_quarterly=None):
     """Mutates `data` in place: recomputes trailingEps (and trailingPE,
     price/trailingEps) as the sum of the 4 MOST RECENT quarterly Diluted
     EPS values from yfinance's own quarterlyIncomeStmt, when at least 4
@@ -1159,7 +1708,19 @@ def reconcile_trailing_eps(data, raw_stmts, xbrl=None):
     forwardEps/eulerFwdEps2y etc. are untouched; this only overrides
     trailingEps/trailingPE, and only when 4 real quarters are present (a
     ticker with sparser quarterly coverage keeps whatever build_screen_row
-    already set from yfinance's own trailingEps field, unchanged).
+    already set from yfinance's own trailingEps field, unless Eulerpool's
+    own leg below can stand in instead).
+
+    UPDATE, 2026-12-13: yfinance's `quarterlyIncomeStmt` no longer carries
+    a "Diluted EPS" row AT ALL -- confirmed live (a fresh `yf.Ticker(...).
+    quarterly_income_stmt` call, not a stale-fetch issue) across every
+    ticker checked, so the branch below that used to be a rare "sparser
+    coverage" fallback is now the COMMON case. When it triggers,
+    Eulerpool's own trailing-4-quarter diluted EPS sum (_euler_trailing_
+    eps) is used as trailingEps/trailingPE DIRECTLY, not merely as a
+    confirming blend -- see that branch's own comment for the live
+    validation that made this an acceptable primary source rather than a
+    downgrade.
 
     `xbrl` (SEC XBRL_FACTS_FILE, optional) extends the outlier guard's own
     reference pool below with up to SEC_OUTLIER_REFERENCE_YEARS of SEC's
@@ -1176,8 +1737,16 @@ def reconcile_trailing_eps(data, raw_stmts, xbrl=None):
     (confirmed live, AAPL: FY2007 onward) -- annual, not quarterly, hence
     the /4 approximation, imprecise but adequate for a coarse sigma test,
     not a replacement for eps_volatility's own more careful per-fact
-    handling."""
+    handling.
+
+    `euler_income_quarterly` (modules.eulerpool.
+    fetch_income_statement_quarterly's own output, optional) feeds
+    _euler_trailing_eps, a SECOND trailing-4-quarter diluted EPS sum
+    averaged into trailingEps once the outlier guard above has already
+    produced a clean one -- see that function's own docstring for the
+    live validation (within 1-3% across 8 tickers including a bank)."""
     xbrl = xbrl or {}
+    euler_income_quarterly = euler_income_quarterly or {}
     for ticker, row in data.items():
         stmts = raw_stmts.get(ticker) or {}
         q_eps = (stmts.get("quarterlyIncomeStmt") or {}).get("Diluted EPS") or {}
@@ -1186,6 +1755,30 @@ def reconcile_trailing_eps(data, raw_stmts, xbrl=None):
             key=lambda dv: dv[0], reverse=True,
         )
         if len(all_quarters) < 4:
+            # yfinance's own quarterlyIncomeStmt no longer carries a
+            # "Diluted EPS" row AT ALL as of 2026-12-13 (confirmed live,
+            # a fresh yf.Ticker(...).quarterly_income_stmt call -- not a
+            # stale-cache issue, an actual upstream change, affecting
+            # every ticker checked) -- this branch is now the COMMON
+            # case, not a rare gap. Eulerpool's own trailing-4-quarter
+            # diluted EPS sum (_euler_trailing_eps) becomes the PRIMARY
+            # figure here instead of just a confirming blend (which only
+            # ever runs below, once yfinance's path has already produced
+            # something to confirm) -- validated live as reliable enough
+            # to stand alone: within 1-3% of the prior yfinance-based
+            # trailingPE across 8 sample tickers including a bank, before
+            # this fallback existed at all. No outlier-guard pass here
+            # (nothing to run it against without yfinance's own older
+            # quarters/SEC annual reference pool being tied to a primary
+            # figure that no longer exists) -- trusted directly, same as
+            # any other single-source raw provider field elsewhere in
+            # this file.
+            euler_only = _euler_trailing_eps(euler_income_quarterly.get(ticker))
+            if euler_only is not None and euler_only > TTM_EPS_EPSILON:
+                row["trailingEps"] = round(euler_only, 6)
+                price = to_float(row.get("price"))
+                if price is not None:
+                    row["trailingPE"] = round(price / euler_only, 6)
             continue
         # TTM is still, and only ever, the 4 MOST RECENT quarters -- older
         # history (yfinance's own leftover quarters, plus SEC's annual
@@ -1245,6 +1838,20 @@ def reconcile_trailing_eps(data, raw_stmts, xbrl=None):
             if not changed:
                 break
         ttm_eps = sum(cleaned)
+        euler_ttm_eps = _euler_trailing_eps(euler_income_quarterly.get(ticker)) if euler_income_quarterly else None
+        if euler_ttm_eps is not None and ttm_eps > TTM_EPS_EPSILON and euler_ttm_eps > TTM_EPS_EPSILON:
+            # Average in Eulerpool's own trailing-4-quarter diluted EPS sum
+            # -- only once the outlier guard above has already produced a
+            # clean yfinance-based TTM, same "confirm/refine, don't rescue"
+            # philosophy as earningsGrowth's own Eulerpool leg. Validated
+            # live, 2026-12-13: Eulerpool's own trailing P/E tracked within
+            # 1-3% of this figure across AAPL/MSFT/KO/XOM/PG/GE, INCLUDING
+            # JPM (a bank) -- tighter agreement than any other Eulerpool
+            # blend checked this session, and with no sign-flip risk the
+            # way a bare single-quarter comparison has for earningsGrowth,
+            # since this is already a trailing FOUR-quarter sum on both
+            # sides, not a single period.
+            ttm_eps = (ttm_eps + euler_ttm_eps) / 2
         row["trailingEps"] = round(ttm_eps, 6)
         price = to_float(row.get("price"))
         # TTM_EPS_EPSILON guards against near-cancelling quarters (e.g.
@@ -1454,12 +2061,57 @@ def _net_margin_delta(entry, row):
     return max(-EARN_MARGIN_DELTA_CAP, min(EARN_MARGIN_DELTA_CAP, md)), src
 
 
-def fy_diluted_eps_growth(entry, row):
+def _euler_fy_eps_growth(euler_entry):
+    """Latest FY diluted_eps / prior FY - 1 from Eulerpool's own annual
+    income statement (modules.eulerpool.get_income_statement/
+    fetch_income_statements), using only genuine (non-estimate) periods
+    -- `period` strings ending "e" are forward estimates, same filter as
+    _euler_latest_actual_income above. None on anything not clean: fewer
+    than 2 actual years, a missing diluted_eps, a non-positive prior
+    year, or a rate that would hit _EARNGROWTH_RATE_FLOOR (a turnaround
+    or near-total EPS collapse) -- those are left to fy_diluted_eps_
+    growth's own turnaround/estimate-fallback handling below rather than
+    blended in confused.
+
+    Validated live, 2026-12-13, comparing to the ALREADY-RECONCILED
+    earningsGrowth across 12 tickers: using full fiscal-year diluted EPS
+    (this function) tracks reasonably close for most names (XOM -9.8%
+    euler vs -9.7% reconciled, AAPL +19.5% vs +17.2%, PG +1.2% vs +1.2%).
+    A single-QUARTER YoY comparison was tried first and rejected: it
+    produced outright SIGN FLIPS for XOM (+109.0% quarterly vs -9.7%
+    actual) and T (-90.0% vs +6.8%) -- a single quarter's one-off item
+    (tax charge, impairment, asset sale) can dominate a bare quarterly
+    ratio the way a full fiscal year's total doesn't, the same reason
+    fy_diluted_eps_growth's own SEC leg already compares FULL YEARS, not
+    quarters."""
+    actual = [e for e in (euler_entry or []) if e.get("period") and not str(e["period"]).endswith("e")]
+    if len(actual) < 2:
+        return None
+    prev, latest = actual[-2].get("diluted_eps"), actual[-1].get("diluted_eps")
+    if prev is None or latest is None or prev <= 0:
+        return None
+    prev_eff = max(prev, _EARNGROWTH_PRIOR_FLOOR_FRAC * latest) if latest > 0 else prev
+    growth = latest / prev_eff - 1.0
+    return growth if growth > _EARNGROWTH_RATE_FLOOR else None
+
+
+def fy_diluted_eps_growth(entry, row, euler_entry=None):
     """(fy_growth or None, is_turnaround, source). fy_growth = latest FY
     diluted EPS / prior FY - 1, from SEC company_facts.json (`entry`) first,
     then yfinance income_stmt (fields on `row`). For the SEC path the
     PRIOR-year denominator is floored at _EARNGROWTH_PRIOR_FLOOR_FRAC *
     latest so a near-zero artifact prior year can't blow the ratio up.
+
+    When the SEC/yfinance result above is a genuine trailing rate
+    (source == "fy", not a turnaround or forward-estimate stand-in) AND
+    Eulerpool's own annual diluted EPS (_euler_fy_eps_growth, via the
+    optional `euler_entry` -- modules.eulerpool's own get_income_statement
+    history) also gives a clean rate, the two are averaged (2026-12-13).
+    Eulerpool's leg is used ONLY to confirm/refine an already-clean SEC/
+    yfinance rate, never to rescue a turnaround/implausible one -- a
+    second source doesn't make a one-off-item-contaminated single-year
+    comparison trustworthy, it just risks averaging two unreliable
+    numbers into a falsely-confident one.
 
     A trailing rate that would hit _EARNGROWTH_RATE_FLOOR (earnings
     collapsed to a loss -- a > 100% drop, uninformative as a rate) is
@@ -1493,11 +2145,18 @@ def fy_diluted_eps_growth(entry, row):
         cur_year_eps is not None and fwd_eps is not None
         and (cur_year_eps <= 0) != (fwd_eps <= 0)
     )
+    euler_g = _euler_fy_eps_growth(euler_entry)
 
     def _floor(raw):
         # raw > -1.0: a real decline, keep it. raw <= -1.0 (profit -> loss):
         # prefer the clamped forward estimate, else the -1.0 floor.
         if raw > _EARNGROWTH_RATE_FLOOR:
+            # Average in Eulerpool's own clean FY rate, when there is one --
+            # a second source confirming/refining an already-genuine
+            # trailing rate, never blended into a turnaround/estimate path
+            # below (those don't reach this branch).
+            if euler_g is not None:
+                raw = (raw + euler_g) / 2
             return raw, False, "fy"
         if est_clamped is not None and not est_crosses_zero:
             return est_clamped, False, "est"
@@ -1526,11 +2185,17 @@ def fy_diluted_eps_growth(entry, row):
     return None, False, None
 
 
-def reconcile_earnings_growth(data, xbrl):
+def reconcile_earnings_growth(data, xbrl, euler_income=None):
     """Mutates `data` in place: rewrites each row's earningsGrowth to the
     reconciled figure (the value every scoring site reads), preserving the
     raw quarterly figure as earningsGrowthQ and stamping
-    earningsGrowthSource. `xbrl` = loaded company_facts.json."""
+    earningsGrowthSource. `xbrl` = loaded company_facts.json.
+    `euler_income` (modules.eulerpool.fetch_income_statements' own output,
+    optional) feeds fy_diluted_eps_growth's own Eulerpool leg -- see that
+    function's docstring for why it's a full-fiscal-year comparison, not
+    quarterly, and why it only ever confirms/refines an already-clean SEC/
+    yfinance rate rather than rescuing a turnaround/implausible one."""
+    euler_income = euler_income or {}
     counts = {"eg-turnaround": 0, "eg-tier-a": 0, "eg-blend": 0, "eg-q": 0, "eg-fy": 0, "eg-est": 0}
     md_n = 0
     md_op_n = 0  # earningsMarginDelta rows where the operating leg contributed
@@ -1553,7 +2218,7 @@ def reconcile_earnings_growth(data, xbrl):
         if q is not None:
             row["earningsGrowthQ"] = q          # raw MRQ figure, unfloored
             q = max(q, _EARNGROWTH_RATE_FLOOR)  # a profit -> loss quarter can also print < -100%
-        fy, turnaround, fy_src = fy_diluted_eps_growth(xbrl.get(ticker), row)
+        fy, turnaround, fy_src = fy_diluted_eps_growth(xbrl.get(ticker), row, euler_income.get(ticker))
 
         if turnaround:
             # No reconciled rate -- a % off a <=0 prior year is meaningless.

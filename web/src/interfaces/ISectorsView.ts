@@ -36,6 +36,7 @@ export interface AssetRow {
   insiders: number | null
   savgpe?: number | null
   posval?: number | null
+  beta?: number | null
   // Trailing daily/weekly price return (fraction, e.g. 0.023 = +2.3%),
   // derived from price_history.json -- see SectorsView.tsx's own
   // computeReturns. Optional/nullable: a ticker with fewer than 2 daily
@@ -69,6 +70,16 @@ export interface IndustryGroup {
   count: number
   posValSum: number
   grossValSum: number
+  // Σ(posval × beta) across this group's held tickers -- same convention
+  // as PositionsView.tsx's own portfolio-beta exposure calc, just summed
+  // rather than divided back into an average beta: a net dollar "beta
+  // value" the group's positions behave like for a 1% market move,
+  // directly comparable to posValSum above (a stock at 1.0 beta
+  // contributes the same to both; a high- or low-beta name pulls this
+  // one away from posValSum in either direction). Null component betas
+  // are excluded from the sum (same graceful-degrade as that file's own
+  // `hasBeta` check), not treated as 0 or 1.
+  betaValSum: number
   factors: Record<string, number | null>
   sectorDailyPct: number | null
   sectorWeeklyPct: number | null
@@ -83,6 +94,7 @@ export interface SectorGroup {
   count: number
   posValSum: number
   grossValSum: number
+  betaValSum: number
   factors: Record<string, number | null>
   sectorDailyPct: number | null
   sectorWeeklyPct: number | null

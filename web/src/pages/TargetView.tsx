@@ -146,7 +146,7 @@ export default function TargetView() {
   const [portfolioAll, setPortfolioAll] = useState<Portfolio | null>(null)
   const [portfolioEx, setPortfolioEx] = useState<Portfolio | null>(null)
   // Which target portfolio to show: the full universe, or the variant
-  // with Financial Services + Healthcare + Real Estate excluded
+  // with Real Estate + the Growth cohort excluded
   // (target_portfolio_ex.json).
   const [variant, setVariant] = useState<'all' | 'ex'>('all')
   const portfolio = variant === 'ex' ? portfolioEx : portfolioAll
@@ -190,7 +190,7 @@ export default function TargetView() {
       .then((data) => setPortfolioAll(data))
       .catch((e) => setError(String(e)))
     // Optional -- if it isn't on disk yet the "all" portfolio still renders
-    // and the Ex-Fin/Health tab just shows a loading state.
+    // and the Ex-Real Estate & Growth tab just shows a loading state.
     fetch('/target_portfolio_ex.json')
       .then((r) => (r.ok ? r.json() : Promise.reject()))
       .then((data) => setPortfolioEx(data))
@@ -336,7 +336,7 @@ export default function TargetView() {
             {(
               [
                 { key: 'all', label: 'All sectors' },
-                { key: 'ex', label: 'Ex-Fin, Health & Real Estate' },
+                { key: 'ex', label: 'Ex-Real Estate & Growth' },
               ] as const
             ).map((v) => (
               <button
@@ -417,7 +417,7 @@ export default function TargetView() {
       )}
       {!error && !loaded && variant === 'ex' && portfolioAll !== null && (
         <div className="asset-card">
-          Ex-Fin, Health &amp; Real Estate portfolio not generated yet — run <code>python main.py target</code>.
+          Ex-Real Estate &amp; Growth portfolio not generated yet — run <code>python main.py target</code>.
         </div>
       )}
       {!error && !loaded && !(variant === 'ex' && portfolioAll !== null) && (

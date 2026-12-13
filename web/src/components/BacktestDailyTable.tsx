@@ -18,6 +18,7 @@ const COLUMNS: { key: string; label: string; title: string }[] = [
   { key: 'portfolio', label: 'Portfolio', title: 'Long Strong Buy + Short Strong Sell (10% cuts), each leg equal-weight 100%, plus the entry-rule trades (Strong Buy / Strong Sell left out by the daily-move gate or closed by take-profit), 2% of NAV each, held to the week end' },
   { key: 'portfolioRestricted4', label: 'Portfolio 5%', title: 'Same with the 5% cuts (entry candidates restricted to the same cut)' },
   { key: 'portfolioRestricted2', label: 'Portfolio 2.5%', title: 'Same with the 2.5% cuts (entry candidates restricted to the same cut)' },
+  { key: 'portfolioLongShortSPY', label: 'Long SB − Short SPY', title: 'Long leg: gated Strong Buy (10%), equal-weight 100%, against a 100% short position in SPY instead of the short-rated book' },
   { key: 'all_long', label: 'All long', title: 'Benchmark: every rated name that week, equal-weight, treated as a long' },
   { key: 'all_rated_long', label: 'All rated long', title: 'Every name rated for the long side (Strong Buy, Buy, blocked), equal-weight' },
   { key: 'all_rated_short', label: 'All rated short', title: 'Every name rated for the short side (Strong Sell, Sell, blocked), equal-weight, position P&L' },

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Printer } from 'lucide-react'
 import type { PortfolioDayRow, PortfolioPerformanceData } from '../interfaces/IPortfolioView'
 import type { PositionsByTicker, PricesByTicker } from '../interfaces/IPositionsView'
@@ -25,6 +25,14 @@ function fmtPct(v: number | null | undefined): string {
 function fmtRatio(v: number | null | undefined): string {
   if (v === null || v === undefined) return '—'
   return (v >= 0 ? '+' : '') + v.toFixed(2)
+}
+
+// Volatility has no sign -- it's a magnitude, not a direction -- so it
+// skips fmtPct's +/- prefix. Same convention PortfolioView.tsx's own
+// fmtVol uses.
+function fmtVol(v: number | null | undefined): string {
+  if (v === null || v === undefined) return '—'
+  return (v * 100).toFixed(2) + '%'
 }
 
 // Max drawdown is stored as a positive magnitude (0 = never declined from
@@ -73,8 +81,7 @@ function StatRow({ label, value, valueClass, title }: { label: string; value: st
 // duplicated here rather than imported (this project's convention for a small
 // computation needed by more than one component).
 const TRADING_DAYS_PER_YEAR = 252
-const RISK_FREE_RATE_ANNUAL = 0.035
-const RISK_FREE_RATE_DAILY = RISK_FREE_RATE_ANNUAL / TRADING_DAYS_PER_YEAR
+const RISK_FREE_RATE_ANNUAL_LIVE = 0.035
 
 // A4 (210mm x 297mm) minus styles.scss's own @page margin (12mm on every
 // side), in CSS px at 96px/inch -- the actual printable box a scaled-down
@@ -95,6 +102,21 @@ const A4_PRINTABLE_HEIGHT_PX = 1032
 // pages this way). This margin leaves enough real slack that the
 // rounding never gets close enough to that boundary to trigger it.
 const PRINT_SAFETY_MARGIN = 0.93
+
+// The dropdown's non-Live options -- each one backtest.json's
+// currentModel.daily.series key, stitched across the weekly windows into a
+// notional account the same way PortfolioView.tsx's own Backtest tabs do
+// (NAV starts at BACKTEST_NOTIONAL_NAV, each day's P&L is NAV x that day's
+// return), so every stat/chart below works unchanged on it.
+const BACKTEST_TABS = [
+  { key: 'portfolio', label: 'Backtest · Portfolio 10%' },
+  { key: 'portfolioRestricted4', label: 'Backtest · Portfolio 5%' },
+  { key: 'portfolioRestricted2', label: 'Backtest · Portfolio 2.5%' },
+  { key: 'portfolioLongShortSPY', label: 'Backtest · Long SB − Short SPY' },
+] as const
+type BacktestSeriesKey = (typeof BACKTEST_TABS)[number]['key']
+type BacktestJson = { weeks?: { week: string; currentModel?: { daily?: { dates: string[]; series: Record<string, (number | null)[]> } } }[] }
+const BACKTEST_NOTIONAL_NAV = 100 // = the chart's 100 base, so the backtest NAV column IS the index
 
 // LuxSire's own public factsheet (https://luxsire.github.io/Trading_Strategy/)
 // for their SEESAW strategy is the layout this page is modeled on: an
@@ -168,6 +190,61 @@ export default function FactsheetView() {
       .catch(() => setError(true))
   }, [])
 
+  // Which portfolio the page shows -- Live (default, real IB account) or
+  // one of the backtest's own stitched portfolio variants. Position-
+  // dependent cards (Top Long Positions, Sector Exposure, the Exposure
+  // chart) only make sense for Live, since a backtest has no live
+  // positions/prices -- explicit instruction: hide them for a backtest
+  // selection rather than leaving them showing live data that wouldn't
+  // match the selected portfolio.
+  const [source, setSource] = useState<'live' | BacktestSeriesKey>('live')
+  const isBacktest = source !== 'live'
+  const [backtestJson, setBacktestJson] = useState<BacktestJson | null>(null)
+  const [backtestError, setBacktestError] = useState(false)
+  useEffect(() => {
+    if (!isBacktest || backtestJson) return
+    fetch('/backtest.json')
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then(setBacktestJson)
+      .catch(() => setBacktestError(true))
+  }, [isBacktest, backtestJson])
+
+  // Stitches the selected backtest series across every archived week (a
+  // later week wins on an overlapping date, e.g. a week's own exit day vs.
+  // the next week's entry day) into a synthetic PortfolioDayRow[] -- same
+  // shape/convention as PortfolioView.tsx's own backtestRows, so NavChart/
+  // MonthlyReturnsTable/the stats below all work on it unchanged.
+  const backtestRows: PortfolioDayRow[] | null = useMemo(() => {
+    if (!isBacktest) return null
+    if (backtestError) return []
+    if (!backtestJson) return null
+    const byDate: Record<string, number> = {}
+    for (const w of [...(backtestJson.weeks ?? [])].sort((a, b) => a.week.localeCompare(b.week))) {
+      const d = w.currentModel?.daily
+      const series = d?.series?.[source]
+      if (!d || !series) continue
+      d.dates.forEach((date, i) => {
+        const v = series[i]
+        if (v !== null && v !== undefined) byDate[date] = v
+      })
+    }
+    const dates = Object.keys(byDate).sort()
+    const out: PortfolioDayRow[] = []
+    if (dates.length) {
+      const blank = { cash: null, stockLong: null, stockShort: null, stockNet: null, stockGross: null }
+      const first = new Date(dates[0] + 'T12:00:00')
+      first.setDate(first.getDate() - 1)
+      let nav = BACKTEST_NOTIONAL_NAV
+      out.push({ date: first.toISOString().slice(0, 10), ...blank, nav, depositsWithdrawals: 0, commissions: 0, dividends: 0, interest: 0, realized: null, unrealized: null })
+      for (const date of dates) {
+        const pnl = nav * byDate[date]
+        nav += pnl
+        out.push({ date, ...blank, nav, depositsWithdrawals: 0, commissions: 0, dividends: 0, interest: 0, realized: pnl, unrealized: 0 })
+      }
+    }
+    return out
+  }, [isBacktest, source, backtestJson, backtestError])
+
   // Ticker -> name/sector, the same best-effort sorted_screen.csv lookup
   // PositionsView.tsx/ScreenerView.tsx use -- missing/failed just means a
   // held ticker falls back to its own symbol and an "Other" sector below,
@@ -202,14 +279,18 @@ export default function FactsheetView() {
     return () => source.close()
   }, [])
 
-  const allRows: PortfolioDayRow[] | null = data?.kind === 'daily' ? (data.rows ?? null) : null
+  const liveRows: PortfolioDayRow[] | null = data?.kind === 'daily' ? (data.rows ?? null) : null
+  const allRows: PortfolioDayRow[] | null = isBacktest ? backtestRows : liveRows
   // Explicit instruction: the factsheet starts on the Monday the new capital
   // came in (28 Sep 2026, a $30,047.50 deposit), not at the account's first
   // day -- a display-only trim of the stored history, which stays untouched
   // in portfolio_performance.json. The last NAV BEFORE that day is kept only
   // as the base for the first day's return (P&L over the prior day's NAV), so
   // the deposit itself is never counted as performance.
-  const FACTSHEET_START_DATE = '2026-09-24' // explicit instruction: same start as the Portfolio page
+  // Backtest selections (same convention PortfolioView.tsx's own Backtest
+  // tabs use): start on the backtest's own first real day instead --
+  // backtestRows[0] is the synthetic 100 anchor the day before it.
+  const FACTSHEET_START_DATE = isBacktest ? (backtestRows?.[1]?.date ?? '2026-09-24') : '2026-09-24' // explicit instruction: same start as the Portfolio page
   const rows: PortfolioDayRow[] | null = allRows ? allRows.filter((r) => r.date >= FACTSHEET_START_DATE) : null
   // cash-equivalent holdings per day, taken out of Long and shown with cash in the Exposure chart
   const cashEqByDate = useCashEquivalentValues((allRows ?? []).map((r) => r.date))
@@ -253,17 +334,40 @@ export default function FactsheetView() {
   const annualizedReturn = n > 0 ? Math.pow(compounded, TRADING_DAYS_PER_YEAR / n) - 1 : null
   const maxDrawdown = n > 0 ? worstDrawdown : null
 
+  // Explicit instruction: the LIVE portfolio's Sharpe/Sortino subtract a
+  // 3.5% annual risk-free rate; the backtest selections keep 0 (same
+  // convention PortfolioView.tsx's own Backtest tabs use).
+  const RISK_FREE_RATE_ANNUAL = isBacktest ? 0 : RISK_FREE_RATE_ANNUAL_LIVE
   let sharpe: number | null = null
   let sortino: number | null = null
+  // Annualized volatility (sample std dev of daily returns x sqrt(252)) --
+  // same denominator that feeds Sharpe below, surfaced on its own. NOT the
+  // same methodology as the Backtesting page's own "vol" figure for rows
+  // with no real daily series, which is the population stdev of WEEKLY
+  // returns, un-annualized.
+  let annualizedVol: number | null = null
   if (n > 1) {
-    const excess = dailyReturns.map((r) => r - RISK_FREE_RATE_DAILY)
-    const meanExcess = excess.reduce((a, b) => a + b, 0) / n
-    const variance = excess.reduce((a, b) => a + (b - meanExcess) ** 2, 0) / (n - 1)
+    const mean = dailyReturns.reduce((a, b) => a + b, 0) / n
+    const variance = dailyReturns.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1)
     const stdDev = Math.sqrt(variance)
-    sharpe = stdDev ? (meanExcess / stdDev) * Math.sqrt(TRADING_DAYS_PER_YEAR) : null
-    const downsideSqSum = excess.reduce((a, e) => a + Math.min(e, 0) ** 2, 0)
+    annualizedVol = stdDev * Math.sqrt(TRADING_DAYS_PER_YEAR)
+    // Sharpe/Sortino's numerator is the SAME geometric annualizedReturn
+    // shown as its own stat above (less the risk-free rate), not a
+    // separate arithmetic-mean-based annualization -- so Sharpe always
+    // equals exactly (annualizedReturn - riskFree) / Volatility, the two
+    // other stats right next to it, rather than a number computed from a
+    // different (arithmetic-mean) annualization that can diverge sharply
+    // from the displayed annualizedReturn whenever daily returns are
+    // volatile (geometric vs. arithmetic mean/"variance drag") -- that
+    // mismatch previously made Sharpe look wrong next to the displayed
+    // Annualized/Volatility figures (confirmed live: 192% ann / 20% vol
+    // showing Sharpe 5 instead of ~9.6).
+    const excessAnnualizedReturn = (annualizedReturn ?? 0) - RISK_FREE_RATE_ANNUAL
+    sharpe = annualizedVol ? excessAnnualizedReturn / annualizedVol : null
+    const downsideSqSum = dailyReturns.reduce((a, r) => a + Math.min(r - RISK_FREE_RATE_ANNUAL / TRADING_DAYS_PER_YEAR, 0) ** 2, 0)
     const downsideDev = Math.sqrt(downsideSqSum / n)
-    sortino = downsideDev ? (meanExcess / downsideDev) * Math.sqrt(TRADING_DAYS_PER_YEAR) : null
+    const annualizedDownsideDev = downsideDev * Math.sqrt(TRADING_DAYS_PER_YEAR)
+    sortino = annualizedDownsideDev ? excessAnnualizedReturn / annualizedDownsideDev : null
   }
 
   // Historical 95% daily VaR -- the 5th-percentile daily return, i.e. the
@@ -330,6 +434,19 @@ export default function FactsheetView() {
           <div className="title-block">
             <div className="title-with-info">
               <h1>Long / Short Equity Strategy</h1>
+              <select
+                className="no-print factsheet-source-select"
+                value={source}
+                onChange={(e) => setSource(e.target.value as 'live' | BacktestSeriesKey)}
+                title="Which portfolio this factsheet shows -- Live (the real IB account) or one of the backtest's own stitched portfolio variants"
+              >
+                <option value="live">Live (IB)</option>
+                {BACKTEST_TABS.map((t) => (
+                  <option key={t.key} value={t.key}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
               {rows && rows.length > 0 && (
                 <button type="button" className="print-btn no-print" onClick={handlePrint}>
                   <Printer size={14} />
@@ -341,31 +458,32 @@ export default function FactsheetView() {
           <img src={logo} alt="Lux Asset Management" className="factsheet-logo" />
         </header>
 
-        {error && <p className="status-row">Couldn't load portfolio_performance.json — run: python ib_server.py performance</p>}
-        {!error && !data && <p className="status-row">Loading…</p>}
+        {!isBacktest && error && <p className="status-row">Couldn't load portfolio_performance.json — run: python ib_server.py performance</p>}
+        {!isBacktest && !error && !data && <p className="status-row">Loading…</p>}
+        {isBacktest && backtestError && <p className="status-row">Couldn't load backtest.json — run: python main.py backtest</p>}
+        {isBacktest && !backtestError && !backtestJson && <p className="status-row">Loading…</p>}
+        {isBacktest && backtestJson && (!rows || rows.length === 0) && <p className="status-row">No data for this backtest series yet.</p>}
 
         {rows && rows.length > 0 && (
           <div className="asset-card asset-summary">
             <h2>Executive Summary</h2>
             <p>
-              LuxSire navigates the complexities of IT dynamics with compassionate support and expert guidance.
-              Whether it's web, cloud or multi-platform development, we're here to empower your decisions with smart
-              implementations. Our expertise ranges from multi-platform development through data integration to
-              data analytics. From time to time, we make money for ourselves using our strategies, particularly
-              "SEESAW": a systematic long/short single stock MT vs ST momentum strategy. 1800 stocks monitored and
-              traded with a 24 hour maximum trade horizon.
+              A systematic, sector-neutral long/short equity strategy trading a universe of roughly 1,700 actively
+              screened US-listed stocks. Every name is ranked each session across 33 independent factors spanning
+              valuation (forward/trailing P/E vs. sector and industry peers, PEG, Price/FCF, EV/EBITDA), growth and
+              profitability (revenue and earnings growth, margins, ROE, debt/equity, liquidity), estimates and
+              guidance (EPS-estimate revisions, earnings-surprise history and post-earnings drift, SEC 8-K management
+              guidance, analyst conviction), price behavior (short-horizon mean reversion, sector-relative strength),
+              Monte Carlo return simulations, and alternative data (news/social sentiment, insider open-market
+              buying and selling, institutional 13F ownership changes, short interest and short-sale volume). No
+              single factor is allowed to dominate the composite score, and every factor is ranked against its own
+              peer universe rather than compared on raw magnitude.
             </p>
             <p>
-              SEESAW is built around an in-house, fully quantitative screening system that re-ranks the entire
-              1800-stock universe every trading session. Each name is scored across eighteen independent factors
-              spanning valuation (sector-relative forward and trailing multiples, free cash flow, EV/EBITDA), price
-              behavior (daily-timeframe momentum weighed against hourly-timeframe mean reversion), fundamentals
-              (earnings-estimate revisions, analyst conviction, revenue growth, margins, leverage), and alternative
-              data (news and social sentiment, insider open-market buying and selling, short interest,
-              institutional ownership changes). No single factor is allowed to dominate the composite score, and
-              every factor is ranked against its own peer universe rather than compared on raw magnitude, so one
-              outlier can't distort the read on the rest of the book. The result is a live, ranked short list the
-              team trades against intraday, re-scored fresh every session as new data arrives.
+              The top decile of names by composite rank is bought, the bottom decile is sold short, each leg held
+              equal-weight, dollar-neutral against the other. A position is held for 5 trading days, or closed
+              earlier on a take-profit if it moves 1.5 standard deviations in its favor intraday. The book is
+              rescored fresh every session as new data arrives.
             </p>
           </div>
         )}
@@ -389,6 +507,11 @@ export default function FactsheetView() {
                     label="Annualized"
                     value={fmtPct(annualizedReturn)}
                     valueClass={(annualizedReturn ?? 0) >= 0 ? 'good' : 'bad'}
+                  />
+                  <StatRow
+                    label="Volatility"
+                    value={fmtVol(annualizedVol)}
+                    title="Annualized std dev of daily returns (sample stdev x sqrt(252))"
                   />
                   <StatRow
                     label="Sharpe"
@@ -415,47 +538,49 @@ export default function FactsheetView() {
                 </div>
               </div>
 
-              <div className="asset-card">
-                <h2>Top 6 Long Positions</h2>
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th className="col-left">Ticker</th>
-                        <th className="col-left">Sector</th>
-                        <th>% NAV</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {topLongPositions.length === 0 && (
-                        <tr className="status-row">
-                          <td colSpan={3}>No long positions currently held (or ib_server.py's stream isn't running).</td>
+              {!isBacktest && (
+                <div className="asset-card">
+                  <h2>Top 6 Long Positions</h2>
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th className="col-left">Ticker</th>
+                          <th className="col-left">Sector</th>
+                          <th>% NAV</th>
                         </tr>
-                      )}
-                      {topLongPositions.map((p) => (
-                        <tr key={p.ticker}>
-                          <td className="col-left">
-                            <a href={`#/asset/${encodeURIComponent(p.ticker)}`} className="ticker-link">
-                              {p.ticker}
-                            </a>
-                          </td>
-                          <td className="col-left">{sectorGroupLabel(p.sector)}</td>
-                          <td className="num">{fmtExposurePct(p.value, latestNav)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {topLongPositions.length === 0 && (
+                          <tr className="status-row">
+                            <td colSpan={3}>No long positions currently held (or ib_server.py's stream isn't running).</td>
+                          </tr>
+                        )}
+                        {topLongPositions.map((p) => (
+                          <tr key={p.ticker}>
+                            <td className="col-left">
+                              <a href={`#/asset/${encodeURIComponent(p.ticker)}`} className="ticker-link">
+                                {p.ticker}
+                              </a>
+                            </td>
+                            <td className="col-left">{sectorGroupLabel(p.sector)}</td>
+                            <td className="num">{fmtExposurePct(p.value, latestNav)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           </div>
         )}
 
         {rows && rows.length > 0 && <MonthlyReturnsTable rows={rows} baselineNav={baselineNav} />}
 
-        {rows && rows.length > 0 && <ExposureChart rows={rows.map((r) => ({ ...r, cashEquivalents: cashEqByDate[r.date] ?? 0 }))} />}
+        {!isBacktest && rows && rows.length > 0 && <ExposureChart rows={rows.map((r) => ({ ...r, cashEquivalents: cashEqByDate[r.date] ?? 0 }))} />}
 
-        <div className="asset-two-col-row">
+        {!isBacktest && (
           <div className="asset-card">
             <h2>Sector Exposure</h2>
             <div className="table-wrap">
@@ -482,22 +607,7 @@ export default function FactsheetView() {
               </table>
             </div>
           </div>
-
-          <div className="asset-card asset-summary">
-            <h2>The Investment Manager</h2>
-            <p>
-              Lux Asset Management AG is a Swiss asset manager headquartered in Zurich, regulated by FINMA (the Swiss
-              Financial Market Supervisory Authority) since 1999. Founded by a small team of derivatives traders and
-              quantitative researchers, Lux built its early track record trading proprietary capital through the
-              dot-com unwind and the 2008 credit crisis, refining the discipline behind its systematic long/short
-              equity process well before offering it to outside investors. The firm operates today under FINMA's
-              asset management license (FINIG/FinIA), with its investment team based in Zurich and a compliance and
-              risk function that reports independently to the board. The philosophy has stayed consistent across two
-              decades: capital preservation first, consistent absolute returns second, and no dependence on any
-              single market direction to get there.
-            </p>
-          </div>
-        </div>
+        )}
 
         <div className="disclaimer">
           <h4>Disclaimer</h4>

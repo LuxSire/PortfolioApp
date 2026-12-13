@@ -262,6 +262,7 @@ export default function SectorsView() {
             upside: toNum(r.targetUpside),
             mom: toNum(r.momentum),
             mr: toNum(r.meanReversion),
+            beta: toNum(r.beta),
             sc: toNum(r.score),
             sent: toNum(sentiment[r.ticker]?.score),
             newsSent: newsSent.avg !== null ? newsSent.avg - 3 : null,
@@ -330,6 +331,7 @@ export default function SectorsView() {
       upside: null,
       mom: null,
       mr: null,
+      beta: null,
       sc: null,
       sent: null,
       newsSent: null,
@@ -424,6 +426,14 @@ export default function SectorsView() {
     }
     const posValSum = (groupRows: AssetRow[]) => groupRows.reduce((s, r) => s + (r.posval ?? 0), 0)
     const grossValSum = (groupRows: AssetRow[]) => groupRows.reduce((s, r) => s + Math.abs(r.posval ?? 0), 0)
+    // Σ(posval × beta), skipping any row with no posval or no beta --
+    // same "excluded, not defaulted to 0 or 1" treatment as PositionsView
+    // .tsx's own portfolio-beta exposure calc.
+    const betaValSum = (groupRows: AssetRow[]) =>
+      groupRows.reduce((s, r) => {
+        if (r.posval === null || r.posval === undefined || r.beta === null || r.beta === undefined || !Number.isFinite(r.beta)) return s
+        return s + r.posval * r.beta
+      }, 0)
     const sectors: SectorGroup[] = [...bySector.entries()].map(([sectorGroup, byIndustry]) => {
       const sectorRows = [...byIndustry.values()].flat()
       const { factors, count } = computeFactorAverages(sectorRows, () => 1) as unknown as {
@@ -440,6 +450,7 @@ export default function SectorsView() {
           count: industryCount,
           posValSum: posValSum(industryRows),
           grossValSum: grossValSum(industryRows),
+          betaValSum: betaValSum(industryRows),
           factors: industryFactors,
           sectorDailyPct: meanOf(industryRows, 'dailyPct'),
           sectorWeeklyPct: meanOf(industryRows, 'weeklyPct'),
@@ -453,6 +464,7 @@ export default function SectorsView() {
         count,
         posValSum: posValSum(sectorRows),
         grossValSum: grossValSum(sectorRows),
+        betaValSum: betaValSum(sectorRows),
         factors,
         sectorDailyPct: meanOf(sectorRows, 'dailyPct'),
         sectorWeeklyPct: meanOf(sectorRows, 'weeklyPct'),
@@ -530,6 +542,7 @@ export default function SectorsView() {
                 <th># Assets</th>
                 <th title="Sum of |position value| across this group's held tickers -- long and short both add, unlike Pos Value below which nets them.">Gross Value</th>
                 <th>Pos Value</th>
+                <th title="Σ(position value × beta) across this group's held tickers -- the net dollar exposure, reweighted by each position's own market sensitivity instead of its raw dollar value. A ticker with no beta on file is excluded from the sum, not treated as 0 or 1.">Beta Value</th>
                 <th title="Every ticker in this group, equal-weighted">Sector 1D</th>
                 <th title="Every ticker in this group, equal-weighted">Sector 1W</th>
                 <th title="Held tickers in this group only, weighted by position value">Pos 1D</th>
@@ -558,6 +571,7 @@ export default function SectorsView() {
                       <td className="num">{sector.count}</td>
                       <td className="num">{fmtMoney(sector.grossValSum || null)}</td>
                       <td className="num">{fmtMoney(sector.posValSum || null)}</td>
+                      <td className="num">{fmtMoney(sector.betaValSum || null)}</td>
                       <td className={`num ${sector.sectorDailyPct === null ? '' : sector.sectorDailyPct >= 0 ? 'good' : 'bad'}`}>
                         {fmtRet(sector.sectorDailyPct)}
                       </td>
@@ -588,6 +602,7 @@ export default function SectorsView() {
                               <td className="num">{industry.count}</td>
                               <td className="num">{fmtMoney(industry.grossValSum || null)}</td>
                               <td className="num">{fmtMoney(industry.posValSum || null)}</td>
+                              <td className="num">{fmtMoney(industry.betaValSum || null)}</td>
                               <td className={`num ${industry.sectorDailyPct === null ? '' : industry.sectorDailyPct >= 0 ? 'good' : 'bad'}`}>
                                 {fmtRet(industry.sectorDailyPct)}
                               </td>
@@ -631,6 +646,13 @@ export default function SectorsView() {
                                     <td className="num">—</td>
                                     <td className="num">{fmtMoney(t.posval !== null && t.posval !== undefined ? Math.abs(t.posval) : null)}</td>
                                     <td className="num">{fmtMoney(t.posval)}</td>
+                                    <td className="num">
+                                      {fmtMoney(
+                                        t.posval !== null && t.posval !== undefined && t.beta !== null && t.beta !== undefined && Number.isFinite(t.beta)
+                                          ? t.posval * t.beta
+                                          : null
+                                      )}
+                                    </td>
                                     <td className={`num ${t.dailyPct === null || t.dailyPct === undefined ? '' : t.dailyPct >= 0 ? 'good' : 'bad'}`}>
                                       {fmtRet(t.dailyPct)}
                                     </td>

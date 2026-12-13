@@ -432,7 +432,19 @@ def insiders_rank(rows, insider_scores):
     rescale."""
     transaction_ranks = {symbol: (1 - insider_scores[symbol]) / 2 if symbol in insider_scores else 1.0 for symbol, _ in rows}
     ownership_ranks = rank_ascending(rows, high_is_better_key("heldPercentInsiders"))
-    return {symbol: (transaction_ranks[symbol] + ownership_ranks[symbol]) / 2 for symbol, _ in rows}
+    raw = {symbol: (transaction_ranks[symbol] + ownership_ranks[symbol]) / 2 for symbol, _ in rows}
+    # Flipped (1 - raw) -- explicit instruction, 2026-12-06: this factor's
+    # own live rank-IC reads backwards on this universe (count-based rho
+    # -0.134, dollar-weighted -0.193 -- see this function's own docstring
+    # and load_insider_scores' own comment), i.e. heavy insider BUYING
+    # actually leads WORSE forward returns here and heavy SELLING leads
+    # better ones -- a genuine contrarian signal, not noise to zero out.
+    # Inverting it here (rather than just negating FACTOR_WEIGHTS' own
+    # weight) keeps every rank in this file's shared 0=best/1=worst
+    # convention, so backtest.py's IC sign-flip convention and the
+    # Scoring page's display both stay consistent with every other
+    # factor.
+    return {symbol: 1 - raw[symbol] for symbol in raw}
 
 
 # ---------------------------------------------------------------------- #
@@ -469,6 +481,20 @@ _GRADE_TIER_SCORE = {
     "Peer Perform": 0.0,
     "Underweight": -0.5, "Reduce": -0.5,
     "Sell": -1.0, "Underperform": -1.0,
+    # yfinance-specific spellings/tiers, added for analyst_rank_yf
+    # (2026-12-13) -- yfinance's own upgrades_downgrades ToGrade column
+    # uses a handful of wordings Eulerpool's own grade vocabulary never
+    # produced, confirmed live against AAPL/JPM's own history. A couple
+    # (Equal-Weight/In-Line) are just a hyphenated respelling of a tier
+    # already above; normalized to those exact keys at fetch time
+    # (modules.IBApp.get_yf_statements) rather than duplicated here.
+    # Accumulate/Add/Top Pick/Strong Sell/Negative/Sector Underperform/
+    # Market Underperform are genuinely new tiers this dict never needed
+    # for Eulerpool's own vocabulary.
+    "Strong Sell": -1.0,
+    "Top Pick": 1.0,
+    "Accumulate": 0.5, "Add": 0.5,
+    "Negative": -0.5, "Sector Underperform": -0.5, "Market Underperform": -0.5,
 }
 
 
@@ -622,27 +648,19 @@ def analyst_grade_rank(rows, grade_scores):
 ANALYST_CONSENSUS_MAX_AGE_DAYS = 730
 
 
-def analyst_consensus_score(grades_file, today=None):
-    """{ticker: score in [-1, 1]} -- where sell-side coverage stands RIGHT
-    NOW, in aggregate, as opposed to load_analyst_grade_scores' "how has
-    it been MOVING lately." For each ticker, takes every grading firm's
-    MOST RECENT grade (new_grade off whichever of that firm's own rows is
-    newest -- covers maintain/init rows too, not just upgrade/downgrade,
-    since a firm's current stance is still current even if they haven't
-    changed it), maps each to _GRADE_TIER_SCORE, and averages across
-    firms. A firm whose last-seen row is older than
-    ANALYST_CONSENSUS_MAX_AGE_DAYS, or whose grade label isn't in
-    _GRADE_TIER_SCORE, doesn't contribute. A ticker where no firm's
-    current grade is scorable (no coverage on file, or all of it stale/
-    unrecognized) is left out of the returned map -- see
-    analyst_consensus_rank for the missing=neutral treatment.
-    `today` overrides "now" for testing; defaults to date.today()."""
-    try:
-        with open(grades_file) as f:
-            grades_by_ticker = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-
+def consensus_score_from_events(grades_by_ticker, today=None):
+    """{ticker: score in [-1, 1]} -- the shared core both
+    analyst_consensus_score (Eulerpool, from a file on disk) and
+    analyst_rank_yf's own yfinance leg (from upgrades_downgrades events
+    already in memory via raw_yf_statements.json, no separate file) call
+    with their own {ticker: [events]} dict, same event shape either way
+    ({"date", "grading_company", "new_grade"}) -- split out
+    (2026-12-13) so the two independently-sourced analyst-conviction
+    factors (`analyst`/`analyst_yf`) share one "most recent grade per
+    firm, averaged" implementation rather than two copies that could
+    silently drift apart. See analyst_consensus_score's own docstring for
+    the full "most recent grade per firm" / staleness-window reasoning,
+    unchanged here."""
     cutoff = ((today or date.today()) - timedelta(days=ANALYST_CONSENSUS_MAX_AGE_DAYS)).isoformat()
     scores = {}
     for ticker, events in grades_by_ticker.items():
@@ -663,6 +681,29 @@ def analyst_consensus_score(grades_file, today=None):
         if tiers:
             scores[ticker] = statistics.fmean(tiers)
     return scores
+
+
+def analyst_consensus_score(grades_file, today=None):
+    """{ticker: score in [-1, 1]} -- where sell-side coverage stands RIGHT
+    NOW, in aggregate, as opposed to load_analyst_grade_scores' "how has
+    it been MOVING lately." For each ticker, takes every grading firm's
+    MOST RECENT grade (new_grade off whichever of that firm's own rows is
+    newest -- covers maintain/init rows too, not just upgrade/downgrade,
+    since a firm's current stance is still current even if they haven't
+    changed it), maps each to _GRADE_TIER_SCORE, and averages across
+    firms. A firm whose last-seen row is older than
+    ANALYST_CONSENSUS_MAX_AGE_DAYS, or whose grade label isn't in
+    _GRADE_TIER_SCORE, doesn't contribute. A ticker where no firm's
+    current grade is scorable (no coverage on file, or all of it stale/
+    unrecognized) is left out of the returned map -- see
+    analyst_consensus_rank for the missing=neutral treatment.
+    `today` overrides "now" for testing; defaults to date.today()."""
+    try:
+        with open(grades_file) as f:
+            grades_by_ticker = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    return consensus_score_from_events(grades_by_ticker, today=today)
 
 
 def analyst_consensus_rank(rows, consensus_scores):
@@ -1067,23 +1108,105 @@ def roe_rank(rows):
     return rank_ascending(rows, key)
 
 
+# Same "an outlier can't claim the best rank ahead of a genuinely
+# exceptional real number" discipline as ROE_CAP -- p99 returnOnAssets
+# across the universe is ~0.26 (confirmed live), so 0.5 sits comfortably
+# above any real sustained ROA while still catching a near-zero-asset-
+# base artifact the same way ROE_CAP catches near-zero-equity ones.
+ROA_CAP = 0.5
+
+
+def roa_rank(rows):
+    """High returnOnAssets ranks better, capped at ROA_CAP first (same
+    reasoning as roe_rank's own ROE_CAP). Negative ROA means negative net
+    income relative to assets -- a qualitatively worse signal than "low
+    positive" ROA, same treatment roe_rank gives negative returnOnEquity.
+    Deliberately independent of roe_rank rather than folded into it: ROA
+    strips out leverage (net income / TOTAL assets, not just equity), so
+    a name can look excellent on ROE purely from debt while ROA stays
+    ordinary -- see debt_rank for the leverage side of that same
+    distinction. New factor (explicit instruction, 2026-12-06), funded by
+    -1pp each on fair_value/earnings_pead -- see FACTOR_WEIGHTS' own
+    comment."""
+    def key(d):
+        value = to_float(d.get("returnOnAssets"))
+        return -min(value, ROA_CAP) if value is not None and value > 0 else None
+    return rank_ascending(rows, key)
+
+
+def price_to_book_rank(rows):
+    """Low priceToBook ranks better; missing or non-positive (negative
+    book value -- shareholder-equity distress, not "cheap") ranked worst,
+    same neg_if_positive-style treatment pe_rank/peg_rank give their own
+    non-positive case. Plain universe-wide ascending rank, same shape as
+    pe_rank itself -- NOT sector/industry-peer-adjusted the way
+    industry_pe_rank/sector_pe_rank are, since this is meant as that same
+    simple global reading for book value specifically (most natural for
+    Financials, where P/B is often the more standard multiple than P/E,
+    but kept universal rather than Financials-only). New factor (explicit
+    instruction, 2026-12-06), funded by -1pp each on fair_value/
+    earnings_pead -- see FACTOR_WEIGHTS' own comment."""
+    def key(d):
+        value = to_float(d.get("priceToBook"))
+        return value if value is not None and value > 0 else None
+    return rank_ascending(rows, key)
+
+
+def price_to_tangible_book_rank(rows):
+    """Low priceToTangibleBook ranks better; non-positive is the same
+    distress carve-out price_to_book_rank gives its own non-positive case.
+    Financials-only in practice -- derive.reconcile_price_to_tangible_book
+    only ever populates priceToTangibleBook for that sector (see its own
+    docstring), so priceToTangibleBook is always missing everywhere else,
+    and this factor's own FACTOR_WEIGHTS weight is 0 everywhere but
+    Financials, meaning the universal missing=0.5 default below never
+    actually matters outside that column. Within Financials, a missing
+    value (no filed goodwill/equity data this period) gets the neutral
+    0.5 rather than the worst-case default -- a data-coverage gap, not a
+    bearish signal about the company, same reasoning peg_rank/
+    eps_volatility_rank/earnings_growth_rank already apply via
+    rank_ascending's own missing= parameter. New factor (explicit
+    instruction, 2026-12-13), replacing fcf_rank's own Financials weight:
+    priceToFCF isn't a meaningful valuation multiple for a bank at all
+    (see fcf_rank's own docstring and FACTOR_WEIGHTS' comment) -- not a
+    data gap to patch with a better source, a conceptual mismatch, so
+    this is a genuinely different measure rather than a substitute data
+    source for the same ratio."""
+    def key(d):
+        value = to_float(d.get("priceToTangibleBook"))
+        return value if value is not None and value > 0 else None
+    return rank_ascending(rows, key, missing=0.5)
+
+
 def margin_rank(rows):
     """Equally-weighted average of high profitMargins, high
-    operatingMargins, and high grossMargins ranks. Negative margins mean
-    the company is losing money on an operating or net basis -- a
-    qualitatively worse signal than "low positive" margins, same
-    neg_if_positive treatment as revenueGrowth/ROE. profitMargins is the
-    all-costs-in bottom line; operatingMargins isolates the core business
-    from financing/tax noise; grossMargins isolates it further still,
-    before operating expenses (SG&A, R&D) -- three different points along
-    the income statement, so a name can look fine on one and weak on
-    another (e.g. strong gross margin eaten up by heavy opex spend shows
-    up as a gap between grossMargins and operatingMargins specifically)."""
+    operatingMargins, high grossMargins, and high ebitdaMargins ranks.
+    Negative margins mean the company is losing money on an operating or
+    net basis -- a qualitatively worse signal than "low positive"
+    margins, same neg_if_positive treatment as revenueGrowth/ROE.
+    profitMargins is the all-costs-in bottom line; operatingMargins
+    isolates the core business from financing/tax noise; grossMargins
+    isolates it further still, before operating expenses (SG&A, R&D);
+    ebitdaMargins sits between operating and gross, but D&A-NEUTRAL --
+    unlike operatingMargins, it doesn't swing for capital-intensive
+    businesses whose D&A is large relative to revenue for reasons
+    unrelated to core profitability (explicit instruction, 2026-12-12).
+    Four different points along the income statement, so a name can look
+    fine on one and weak on another (e.g. strong gross margin eaten up
+    by heavy opex spend shows up as a gap between grossMargins and
+    operatingMargins specifically; heavy D&A on top of healthy EBITDA
+    shows up as a gap between ebitdaMargins and operatingMargins)."""
     profit_margin_ranks = rank_ascending(rows, neg_if_positive("profitMargins"))
     operating_margin_ranks = rank_ascending(rows, neg_if_positive("operatingMargins"))
     gross_margin_ranks = rank_ascending(rows, neg_if_positive("grossMargins"))
+    ebitda_margin_ranks = rank_ascending(rows, neg_if_positive("ebitdaMargins"))
     return {
-        symbol: (profit_margin_ranks[symbol] + operating_margin_ranks[symbol] + gross_margin_ranks[symbol]) / 3
+        symbol: (
+            profit_margin_ranks[symbol]
+            + operating_margin_ranks[symbol]
+            + gross_margin_ranks[symbol]
+            + ebitda_margin_ranks[symbol]
+        ) / 4
         for symbol, _ in rows
     }
 
@@ -1225,6 +1348,51 @@ def earnings_pead_rank(rows):
     return rank_ascending(rows, key, missing=0.5)
 
 
+def eulerpool_peg_rank(rows):
+    """HIGH Eulerpool-based PEG ranks better -- CONTRARIAN, same "priced
+    for perfection" reasoning as peg_rank (see that function's own
+    docstring). A genuinely Eulerpool-anchored PEG variant, not just a
+    second read on the same yfinance-anchored inputs peg_rank already
+    uses:
+    - Numerator: price / fwdEps1y -- Eulerpool's own next-FY consensus
+      EPS (blended 50/50 with yfinance, see derive.reconcile_forward_eps
+      -- same anchor modules.simulations' own EPS-path already reads),
+      divided fresh here rather than reusing yfinance's own forwardPE
+      field.
+    - Denominator: eulerRevGrowth1y -- Eulerpool's own forward (this-FY
+      -> next-FY) consensus REVENUE growth. Explicitly NOT a blend (see
+      reconcile_forward_eps' own docstring) and forward-looking, unlike
+      peg_rank's reconciled_growth_rate (trailing revenueGrowth capped by
+      trailing earningsGrowth). exp_revenue_growth_rank already trades
+      eulerRevGrowth1y alone, contrarian, on the same "priced for
+      perfection" logic; this factor asks the PEG-style question
+      instead -- is the current PRICE, not just the growth rate itself,
+      already baking that forward growth in.
+
+    Weighted 0% everywhere (explicit instruction, 2026-12-12): brand new,
+    no backtest confirmation yet that this combination is predictive on
+    this universe -- same "exists, contributes nothing yet" treatment
+    insiders_rank/options_rank each got before their own validation.
+
+    Non-positive PEG sorts to the worst end via PEG_NONPOSITIVE_SENTINEL,
+    same as peg_rank. Missing eulerRevGrowth1y/fwdEps1y/price gets a
+    neutral 0.5 instead -- no Eulerpool coverage isn't itself a bearish
+    signal."""
+    def key(d):
+        growth = to_float(d.get("eulerRevGrowth1y"))
+        if growth is None or growth <= 0:
+            return None
+        price = to_float(d.get("price"))
+        fwd_eps = to_float(d.get("fwdEps1y"))
+        if price is None or fwd_eps is None or fwd_eps <= 0:
+            return None
+        pe = price / fwd_eps
+        peg = pe / growth
+        return -peg if peg > 0 else -PEG_NONPOSITIVE_SENTINEL
+
+    return rank_ascending(rows, key, missing=0.5)
+
+
 def exp_revenue_growth_rank(rows):
     """LOW eulerRevGrowth1y ranks better -- CONTRARIAN (explicit
     instruction, 2026-11-13, after the backtest rank-IC check found this
@@ -1317,10 +1485,34 @@ def eps_trend_rank(rows):
     mean_reversion_rank): a thinly-covered small-cap with no
     estimate-revision history isn't sending a bearish signal, it's a
     coverage gap -- scoring it worst systematically penalised exactly
-    those names (e.g. small-cap shipping) regardless of fundamentals."""
+    those names (e.g. small-cap shipping) regardless of fundamentals.
+
+    Also blends in eulerEpsRevision0y/1y -- the SAME idea (consensus EPS
+    estimate revision trend) from a second, independent source
+    (Eulerpool's get_estimates instead of yfinance's get_eps_trend(), see
+    derive.reconcile_eulerpool_eps_revision), a 25-day lookback instead of
+    yfinance's fixed 30 (explicit instruction, 2026-12-10). Guarded on
+    whether ANY row actually has a value yet: this leg starts out
+    universally None (derive.eulerpool_eps_revisions_from_history has
+    nothing to diff against until ~25 days of archived snapshots exist --
+    see modules.eulerpool.archive_forward_eps_snapshot), and blending in a
+    rank that's neutral (0.5) for EVERY row would just dilute the real
+    yfinance signal by half in the meantime, not add information. Once
+    real values start showing up, it's averaged in on equal footing with
+    the two yfinance legs (four sub-ranks total, missing=0.5 each) rather
+    than collapsed into one combined "best available" per period --
+    simpler, and each source can disagree without one hiding the other."""
     rev_0y_ranks = rank_ascending(rows, neg_eps_revision("epsRevision0y"), missing=0.5)
     rev_1y_ranks = rank_ascending(rows, neg_eps_revision("epsRevision1y"), missing=0.5)
-    return {symbol: (rev_0y_ranks[symbol] + rev_1y_ranks[symbol]) / 2 for symbol, _ in rows}
+    has_euler_data = any(d.get("eulerEpsRevision0y") is not None or d.get("eulerEpsRevision1y") is not None for _, d in rows)
+    if not has_euler_data:
+        return {symbol: (rev_0y_ranks[symbol] + rev_1y_ranks[symbol]) / 2 for symbol, _ in rows}
+    euler_0y_ranks = rank_ascending(rows, neg_eps_revision("eulerEpsRevision0y"), missing=0.5)
+    euler_1y_ranks = rank_ascending(rows, neg_eps_revision("eulerEpsRevision1y"), missing=0.5)
+    return {
+        symbol: (rev_0y_ranks[symbol] + rev_1y_ranks[symbol] + euler_0y_ranks[symbol] + euler_1y_ranks[symbol]) / 4
+        for symbol, _ in rows
+    }
 
 
 def forecast_return_rank(rows):
@@ -1683,6 +1875,78 @@ def short_volume_ratio_rank(rows, short_interest_scores):
 
 
 # ---------------------------------------------------------------------- #
+#  Options sentiment -- IB option-chain volume/OI (modules.options)       #
+# ---------------------------------------------------------------------- #
+def load_option_sentiment_scores(option_chain_activity_file):
+    """{ticker: raw bullish-minus-bearish score} from
+    OPTION_CHAIN_ACTIVITY_FILE's most recent collected date (see
+    modules.options.collect_option_chain_activity). First-pass version of
+    the Z-scored formula sketched in that module's own docstring (0.30*Z
+    (relative call activity) - 0.30*Z(relative put activity) - 0.20*Z
+    (delta put/call ratio) - 0.20*Z(delta IV skew)): the DELTA terms need
+    at least two collected days to compute a day-over-day change, and this
+    factor is brand new (one collection run so far), so for now this is
+    just that one day's own put/call volume ratio and OTM IV skew (call
+    IV minus put IV at the nearest strikes either side of spot -- not yet
+    cross-sectionally Z-scored, options_rank below does that via
+    rank_ascending the same way every other factor here is turned into a
+    0-1 rank).
+
+    Weighted 0.0 everywhere in FACTOR_WEIGHTS (explicit instruction,
+    2026-12-06): collection only started recently and there's no forward-
+    return check yet confirming either leg is predictive on this universe
+    -- same "exists, contributes nothing yet" treatment insiders_rank got
+    before its own factor-performance check. Revisit the delta terms once
+    OPTION_CHAIN_ACTIVITY_FILE has several days on file.
+
+    {} if the file doesn't exist yet or has no collected dates."""
+    try:
+        with open(option_chain_activity_file) as f:
+            store = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    if not store:
+        return {}
+    latest = store[max(store.keys())]
+    scores = {}
+    for ticker, contracts in (latest.get("tickers") or {}).items():
+        call_volume = sum(to_float(c.get("volume")) or 0 for c in contracts if c.get("right") == "C")
+        put_volume = sum(to_float(c.get("volume")) or 0 for c in contracts if c.get("right") == "P")
+        total_volume = call_volume + put_volume
+        if not total_volume:
+            continue
+        # +1 all-calls, -1 all-puts, 0 evenly split -- bullish-minus-
+        # bearish, same sign convention as load_insider_scores'
+        # (buyValue-sellValue)/total.
+        pc_skew = (call_volume - put_volume) / total_volume
+        call_ivs = [to_float(c.get("impliedVol")) for c in contracts if c.get("right") == "C" and to_float(c.get("impliedVol")) is not None]
+        put_ivs = [to_float(c.get("impliedVol")) for c in contracts if c.get("right") == "P" and to_float(c.get("impliedVol")) is not None]
+        iv_skew = None
+        if call_ivs and put_ivs:
+            # Lower put IV relative to call IV = less downside-crash
+            # premium priced in = more bullish, hence put-minus-call here
+            # (positive = bullish), matching pc_skew's own sign convention.
+            iv_skew = (sum(put_ivs) / len(put_ivs)) - (sum(call_ivs) / len(call_ivs))
+        scores[ticker] = pc_skew if iv_skew is None else (pc_skew + iv_skew) / 2
+    return scores
+
+
+def options_rank(rows, option_scores):
+    """High (bullish) options_scores ranks better; missing ranked NEUTRAL
+    (0.5) -- same reasoning as sentiment_rank/fair_value_rank: the large-
+    cap-only, options-liquid-enough universe this factor can even cover
+    (see modules.options.OPTION_CHAIN_MARKET_CAP_MIN) is a small fraction
+    of the full screen, so "no data" overwhelmingly means "not a mega-
+    cap with a liquid chain," not a bearish tell."""
+    augmented = [(symbol, {**d, "_optionScore": option_scores.get(symbol)}) for symbol, d in rows]
+    return rank_ascending(
+        augmented,
+        lambda d: -d["_optionScore"] if d.get("_optionScore") is not None else None,
+        missing=0.5,
+    )
+
+
+# ---------------------------------------------------------------------- #
 #  Fair value (independent DCF-style valuation) -- Eulerpool              #
 # ---------------------------------------------------------------------- #
 def load_fair_value_scores(fair_value_file):
@@ -1888,6 +2152,46 @@ def is_utilities_sector(sector):
     return any(k in lower for k in _UTILITIES_KEYWORDS)
 
 
+# Deliberately narrow -- just this one industry, not the broader
+# "healthcare" group (Medical Devices, Diagnostics & Research, Medical
+# Care Facilities, Drug Manufacturers - Specialty & Generic all have
+# perfectly normal positive margins/ROE/FCF, confirmed live by sorted_
+# screen.csv medians -- see is_biotech_sector's own docstring).
+BIOTECH_SECTORS = {"Biotechnology"}
+_BIOTECH_KEYWORDS = ("biotech",)
+
+
+def is_biotech_sector(sector):
+    """True only for Biotechnology itself -- what score_rows uses to pick
+    BIOTECH_WEIGHTS over STANDARD_WEIGHTS. Explicit instruction, 2026-
+    12-06, after the user noticed Strong Sell skewing biotech-heavy.
+    Confirmed two ways before building this:
+
+    1. Fundamentals (sorted_screen.csv medians): Biotechnology sits at
+       0% profitMargins/operatingMargins, -34.5% returnOnEquity, and
+       -14.8x priceToFCF -- a pre-revenue, clinical-stage business model,
+       not real distress. Every other healthcare-adjacent industry
+       checked (Medical Devices, Diagnostics & Research, Medical Care
+       Facilities, Drug Manufacturers - Specialty & Generic, Medical
+       Instruments & Supplies) has normal POSITIVE medians on all three --
+       margin_rank/roe_rank/fcf_rank/roa_rank are measuring something real
+       for those, so they correctly stay on STANDARD_WEIGHTS.
+    2. Backtest performance (backtest.json, all 15 weeks pooled): the
+       short_strong_sell group's mean weekly position return was +1.20%
+       for the rest of the book but only -0.35% for Biotechnology
+       specifically (vs. +0.09% for that same broader healthcare-adjacent
+       cohort) -- confirming the structural margin/ROE/FCF/ROA zero-out
+       was putting names into the short book that mostly don't actually
+       go down, diluting the book's real edge, not capturing extra alpha
+       on names that deserved to be there."""
+    if not sector:
+        return False
+    if sector in BIOTECH_SECTORS:
+        return True
+    lower = sector.lower()
+    return any(k in lower for k in _BIOTECH_KEYWORDS)
+
+
 # Minimum trailing revenue growth for the Growth column (see
 # is_growth_cohort / GROWTH_WEIGHTS). >20% YoY is already well into
 # hyper-growth territory -- the median revenueGrowth across the scored
@@ -1921,7 +2225,7 @@ def is_growth_cohort(d):
 
 
 # {factor key: (label, standard weight, Financials weight, Utilities
-# weight, Real Estate weight, Growth weight)} -- single source of truth
+# weight, Growth weight, Biotech weight)} -- single source of truth
 # for score_rows' weighted sums below
 # AND for ib_server.py's GET /api/scoring-formula (the Scoring tab's own
 # table), so the page displaying "what the formula is" can never drift
@@ -1929,30 +2233,36 @@ def is_growth_cohort(d):
 # to 1.00 -- there's no runtime assertion, same as this module's own
 # original docstring note on the single-formula weights it replaces.
 #
-# The Financials column zeroes out debt/liquidity/ev_ebitda/fcf/margin
-# (22% combined -- see is_financials_sector's own docstring for the
-# debt/liquidity/ev_ebitda/fcf reasoning; margin is the same class of
-# not-comparable-for-this-sector problem: a bank's "revenue" in the
+# NOTE (2026-12-13): the "22% zeroed -> eps_trend/growth, pe/short_interest
+# trimmed -> sector_pe/peg" redistribution this comment block used to
+# describe does NOT match the table below as of this date -- checked
+# live, pe/sector_pe/eps_trend/peg/short_interest/debt/liquidity/
+# ev_ebitda/margin are all at (or within 1pp of) their Standard-column
+# value for Financials, not the boosted/trimmed figures this paragraph
+# and the next one describe. Rather than guess which was the stale side
+# (table reverted, or this comment describing a change that was never
+# actually applied), the table is being treated as the intentional one
+# going forward (explicit instruction) -- the paragraphs below are kept
+# as history of what was EXPLORED, not a description of the current
+# column, until each one is individually re-verified against the table.
+#
+# fcf IS still zeroed for Financials (6% -> 0%, 2026-12-13, explicit
+# instruction) -- priceToFCF isn't a meaningful valuation multiple for a
+# bank (its "operating cash flow" is dominated by loan origination/
+# deposit swings, not product profitability -- confirmed live, JPM's own
+# Eulerpool OCF came back -$84B TTM) -- moved onto pe's own +6pp in this
+# column instead of a separate "Price/Net Income" factor, since that
+# would have been mathematically identical to pe (marketCap/netIncome IS
+# trailing P/E) rather than a genuinely new signal.
+#
+# margin is NOT currently zeroed/adjusted for Financials despite the
+# paragraph below describing that as the design -- still an open
+# question (not yet resolved as of 2026-12-13): a bank's "revenue" in the
 # profitMargins/operatingMargins ratio is net interest income + fees, a
 # structurally much smaller denominator than a retailer's gross revenue,
-# so every bank looks like a margin outlier -- confirmed live: bank
-# median profitMargins ~30%/operatingMargins ~43% vs. the rest of the
-# universe's ~4%/~9%, not a real profitability edge) and redistributes
-# that 22% onto eps_trend (+10%, standard 5% -> 15%) and growth (+2%,
-# standard 8% -> 10%). Separately (not part of that 22%, funded by
-# trimming pe and short_interest instead -- see below), sector_pe goes
-# +10% (standard 5% -> 15%) and peg goes +3% (standard 5% -> 8%): pe on
-# its own isn't sector-relative, and confirmed live it was doing most of
-# the damage in an earlier version of this column -- Financials
-# structurally trades at low ABSOLUTE P/E multiples market-wide (banks
-# and insurers both averaged ~0.25 percentile on raw pe_rank vs. 0.50
-# universe-wide), which isn't the same thing as being cheap for ITS OWN
-# sector (sector_pe only read ~0.56-0.62 for the same names) -- boosting
-# the sector-relative version instead of the universe-wide one, and
-# adding peg (also comparable across sectors) funded by trimming
-# short_interest (-3%, standard 8% -> 5%, since it isn't a
-# comparability-across-sectors factor the way pe/margin/debt/etc. are),
-# corrects that without re-introducing a missing-data problem.
+# so every bank looks like a margin outlier against the whole universe
+# (confirmed live: bank median profitMargins ~30%/operatingMargins ~43%
+# vs. the rest of the universe's ~4%/~9%, not a real profitability edge).
 #
 # Revisited again after confirming live that forecast_return (the
 # Monte Carlo simulation's own forecastReturn, see modules/simulations.py)
@@ -2164,7 +2474,30 @@ FACTOR_WEIGHTS = {
     # backtest rank-IC check -- modules.backtest.factor_rank_ic -- showing
     # pe at +0.040, one of the stronger single-factor readings at one of
     # the thinnest weights). Funded by exp_revenue_growth's -1pp below.
-    "pe": ("Forward P/E", 0.03, 0.03, 0.03, 0.03),
+    # -1pp everywhere (explicit instruction, 2026-12-12), funding
+    # euler_peg's own +3pp everywhere below (2pp from peg's own -2pp,
+    # 1pp from here) -- euler_peg's backtest IC came back strong, see
+    # that factor's own comment.
+    #
+    # Financials +6pp (2026-12-13, explicit instruction), funded entirely
+    # by fcf's own -6pp below: priceToFCF isn't a meaningful valuation
+    # multiple for a bank (its "operating cash flow" is dominated by loan
+    # origination/deposit swings, not product profitability -- confirmed
+    # live, JPM's own Eulerpool OCF came back -$84B TTM), and a straight
+    # "Price/Net Income" substitute would have been mathematically
+    # identical to this factor already (marketCap/netIncome IS trailing
+    # P/E, not a new signal) rather than worth adding as its own row, so
+    # the freed weight lands on the P/E factor that substitute would have
+    # duplicated instead. Financials -3pp (2026-12-13, explicit
+    # instruction) moved back onto fcf's own +3pp below, net Financials
+    # +3pp here instead of +6pp. Financials -3pp again (2026-12-13,
+    # explicit instruction), this time moved onto price_to_tangible_
+    # book's own +3pp (its Financials weight 3%->6%) instead of back onto
+    # fcf: fcf's own Financials weight is 0 now (see that row's own
+    # comment -- priceToFCF was dropped for the sector entirely, not
+    # patched), so there's nowhere left on fcf to move this back to; net
+    # Financials 2% here again, same as before any of this started.
+    "pe": ("Forward P/E", 0.02, 0.02, 0.02, 0.02, 0.02),
     # Split into two independently-weighted factors (explicit instruction,
     # 2026-10-30) from the single combined industry-then-sector-fallback
     # sector_pe this replaces -- industry_pe_rank/sector_pe_rank no longer
@@ -2174,11 +2507,36 @@ FACTOR_WEIGHTS = {
     # unchanged): Standard 5->2/3, Financials 12->5/7, Utilities 8->3/5,
     # Real Estate 7->3/4, Growth 6->2/4. Then +1pp industry_pe/-1pp
     # sector_pe everywhere (explicit instruction, 2026-10-31).
-    "industry_pe": ("Forward P/E vs. granular industry peer-median", 0.03, 0.06, 0.04, 0.03),
-    "sector_pe": ("Forward P/E vs. broad sector-group peer-median", 0.02, 0.06, 0.04, 0.03),
+    # Growth 3%->4% (explicit instruction, 2026-12-06), funded by
+    # earnings_growth's own Growth -3pp above (split with peg/options).
+    # Utilities 4%->3% (explicit instruction, 2026-12-12), funding peg's
+    # own Utilities +2pp below alongside sector_pe's own -1pp there.
+    # Growth 4%->3% (explicit instruction, 2026-12-12), same move as
+    # Utilities -- funding peg's own Growth +2pp below alongside
+    # sector_pe's own -1pp there.
+    # Financials 4%->3% (explicit instruction, 2026-12-12), funding
+    # liquidity's own Financials +1pp below.
+    "industry_pe": ("Forward P/E vs. granular industry peer-median", 0.03, 0.03, 0.03, 0.03, 0.03),
+    # Standard/Biotech 2%->3% (explicit instruction, 2026-12-08), funded by
+    # growth's own Standard/Biotech -1pp each below.
+    # Financials 4%->3% (explicit instruction, 2026-12-11), funding
+    # margin's own Financials +1pp below -- the long side of the
+    # Financials cohort has underperformed badly in the backtest (Banks-
+    # Regional alone: -1.4% avg weekly return across 363 position-weeks)
+    # despite this factor's heavier-than-standard weight there.
+    # Utilities 4%->3% (explicit instruction, 2026-12-12), funding peg's
+    # own Utilities +2pp below alongside industry_pe's own -1pp there.
+    # Growth 3%->2% (explicit instruction, 2026-12-12), same move as
+    # Utilities -- Growth was already at 3% here (not 4% like Utilities
+    # was), so matching the "-1pp from each P/E factor" move means this
+    # one drops to 2%, not 3%. Funds peg's own Growth +2pp below
+    # alongside industry_pe's own -1pp there.
+    "sector_pe": ("Forward P/E vs. broad sector-group peer-median", 0.03, 0.03, 0.03, 0.02, 0.03),
     # RealEstate 5%->2% (explicit instruction, 2026-10-25), funding
     # ev_ebitda's own +3pp in RealEstate below.
-    "eps_volatility": ("Yearly EPS volatility", 0.05, 0.05, 0.05, 0.0),
+    # Growth 2%->6% (explicit instruction, 2026-12-12), funded by roa's
+    # own Growth -4pp below, moved out in full.
+    "eps_volatility": ("Yearly EPS volatility", 0.05, 0.05, 0.05, 0.06, 0.05),
     # Financials 0%->1%, RealEstate 5%->6%, Growth 5%->7% (explicit
     # instruction, 2026-10-25) -- the exact weight trimmed off growth's
     # own cut above in each of those three columns.
@@ -2194,7 +2552,25 @@ FACTOR_WEIGHTS = {
     # column below.
     # Financials 1%->5% (explicit instruction, 2026-11-18), funded by
     # eps_trend's own -4pp in that same column below.
-    "fcf": ("Price/FCF", 0.05, 0.05, 0.0, 0.07),
+    # +1pp everywhere (explicit instruction, 2026-12-10), funded by
+    # eps_trend's own -1pp in every column below -- eps_trend just picked
+    # up a second (Eulerpool) revision leg the same instruction added, so
+    # this 1pp move isn't shrinking its signal, just its weight.
+    # Financials 6%->0% (explicit instruction, 2026-12-13) -- moved onto
+    # pe's own +6pp in this column above, see that row's comment. Then
+    # 0%->3% (explicit instruction, same date) moved back from pe's own
+    # -3pp there, net Financials 3% here instead of 0%. Then 3%->0%
+    # again (explicit instruction, same date), this time moved onto the
+    # new price_to_tangible_book factor's own +3pp above instead of back
+    # onto pe: priceToFCF isn't just missing a good data source for
+    # Financials, it's not a meaningful valuation multiple for a bank at
+    # all (its "operating cash flow" is dominated by loan origination/
+    # deposit swings, not profitability -- confirmed live, JPM's own
+    # Eulerpool OCF came back -$84B TTM) -- a conceptual mismatch, not a
+    # sourcing gap, so the fix is a different measure entirely rather
+    # than patching this one. See price_to_tangible_book_rank's own
+    # docstring.
+    "fcf": ("Price/FCF", 0.06, 0.00, 0.01, 0.06, 0.03),
     # RealEstate 0%->3% (explicit instruction, 2026-10-25), funded by
     # eps_volatility's own cut above. Growth 0%->3%, funded by
     # forecast_return's own -3pp below.
@@ -2202,16 +2578,24 @@ FACTOR_WEIGHTS = {
     # there, the strongest reading of any Financials factor, previously
     # weighted at zero. Funded 1pp each from pe_vs_trailing and debt
     # below (both negative IC in Financials).
-    "ev_ebitda": ("EV/EBITDA", 0.04, 0.02, 0.05, 0.03),
+    "ev_ebitda": ("EV/EBITDA", 0.04, 0.04, 0.05, 0.03, 0.04),
     # 3%->2% everywhere (explicit instruction, 2026-10-24), funding half of
     # sector_rel_strength's new 2% weight below -- see that factor's own
     # comment for the other half (earnings_growth 6%->5%).
-    "momentum": ("Reversal (next-day: close location, RSI(2), 3-day return)", 0.02, 0.02, 0.02, 0.02),
+    "momentum": ("Reversal (next-day: close location, RSI(2), 3-day return)", 0.02, 0.02, 0.02, 0.02, 0.02),
     # Utilities 8%->10% (explicit instruction, 2026-10-25), funded by
     # roe's own cut below.
     # Financials 16%->12% (explicit instruction, 2026-11-18), funding
     # fcf's own +4pp in that same column above.
-    "eps_trend": ("EPS-estimate revision trend", 0.08, 0.12, 0.10, 0.11),
+    # -1pp everywhere (explicit instruction, 2026-12-10), funding fcf's
+    # own +1pp in every column above -- this factor now blends in a
+    # second, Eulerpool-sourced revision leg (see its own docstring and
+    # derive.reconcile_eulerpool_eps_revision), a 25-day lookback rather
+    # than yfinance's fixed 30.
+    # -1pp everywhere (explicit instruction, 2026-12-13), funding
+    # analyst_yf's own +1pp below (split with analyst's own -1pp, see
+    # that row's comment).
+    "eps_trend": ("EPS-estimate revision trend", 0.05, 0.05, 0.05, 0.07, 0.07),
     # 1%->0% everywhere (explicit instruction, 2026-10-29): this factor is
     # now just a static 2-year Eulerpool consensus-rating average (its
     # other two legs, targetUpside and recommendationMean/dispersion, were
@@ -2225,7 +2609,14 @@ FACTOR_WEIGHTS = {
     # logic.
     # 2%->3% everywhere (explicit instruction, 2026-12-01), funded by
     # earnings_surprise's own -1pp below.
-    "analyst": ("Analyst conviction (contrarian)", 0.03, 0.03, 0.03, 0.03),
+    # -1pp everywhere (explicit instruction, 2026-12-13), funding
+    # analyst_yf's own +1pp below (split with eps_trend's own -1pp
+    # above) -- the new factor is the same contrarian consensus-rating
+    # read as this one, just sourced from yfinance's own
+    # upgrades_downgrades grade history instead of Eulerpool's, so the
+    # funding split evenly between this factor and eps_trend rather than
+    # coming entirely from this one.
+    "analyst": ("Analyst conviction (contrarian)", 0.02, 0.02, 0.02, 0.02, 0.02),
     # Growth 19%->16% (explicit instruction, 2026-10-25), funding
     # ev_ebitda's own +3pp in Growth above.
     # +2pp everywhere (explicit instruction, 2026-11-07), funded by
@@ -2267,7 +2658,7 @@ FACTOR_WEIGHTS = {
     # instruction, 2026-11-16, same reasoning -- RealEstate/Growth left
     # unchanged again) -- funds sim_sharpe_ratio's own +3pp in those same
     # three columns below.
-    "forecast_return": ("Simulations (sim return)", 0.07, 0.07, 0.07, 0.00),
+    "forecast_return": ("Simulations (sim return)", 0.07, 0.07, 0.07, 0.00, 0.05),
     # PLAIN simReturn/simReturnVol (NOT simSharpe's own Modified/Israelsen
     # version) -- see sim_sharpe_ratio_rank's own docstring for why the
     # plain ratio, not the Modified one, is the correct choice for a
@@ -2290,8 +2681,11 @@ FACTOR_WEIGHTS = {
     # instruction, 2026-11-16) -- funded by trimming forecast_return's own
     # -3pp in those same three columns above (RealEstate/Growth left
     # unchanged, already at 0% there).
-    "sim_sharpe_ratio": ("Simulations (risk-adjusted)", 0.10, 0.10, 0.10, 0.00),
-    "sim_prob_above": ("Simulations (% paths above price)", 0.00, 0.00, 0.00, 0.00),
+    # Standard/Financials/Utilities/Biotech -2pp each (explicit
+    # instruction, 2026-12-12), funding peg's own +2pp in those same four
+    # columns below. Growth left unchanged -- already 0% here.
+    "sim_sharpe_ratio": ("Simulations (risk-adjusted)", 0.08, 0.08, 0.08, 0.00, 0.06),
+    "sim_prob_above": ("Simulations (% paths above price)", 0.00, 0.00, 0.00, 0.00, 0.00),
     # Trimmed in Standard only (3%->2%) to help fund earnings_surprise/
     # earnings_pead, alongside short_interest -- explicit instruction to
     # keep short_interest at a 2% floor rather than cutting it to 0% in
@@ -2301,7 +2695,7 @@ FACTOR_WEIGHTS = {
     # one.
     # Financials 2%->1% (explicit instruction, 2026-10-25, IC -0.089 there)
     # -- half of ev_ebitda's funding above.
-    "pe_vs_trailing": ("Forward P/E vs. Trailing P/E", 0.02, 0.01, 0.02, 0.0),
+    "pe_vs_trailing": ("Forward P/E vs. Trailing P/E", 0.02, 0.02, 0.02, 0.0, 0.02),
     # Standard 0%->1% (explicit instruction, 2026-10-25), funded by
     # liquidity's own cut below (2%->1%). Then Standard/Utilities/Growth
     # +2pp each (explicit instruction, 2026-10-25), funded by debt's own
@@ -2313,7 +2707,32 @@ FACTOR_WEIGHTS = {
     # that function's own comment) its weight is still live, just no
     # longer trusted at its old size for a factor confirmed backwards on
     # two separate internal signal designs.
-    "peg": ("PEG ratio", 0.02, 0.04, 0.03, 0.02),
+    # All four columns moved to a flat 3% (explicit instruction,
+    # 2026-12-05): Standard/Growth +1pp each, Financials -1pp, Utilities
+    # unchanged. debt's own weight below moves the opposite way in each of
+    # those same three columns, acting as this change's parallel funding
+    # source/sink so every column's total stays unchanged.
+    # Growth 3%->4% (explicit instruction, 2026-12-06), funded by
+    # earnings_growth's own Growth -3pp above (split with industry_pe/
+    # options).
+    # Standard/Financials/Utilities/Biotech +2pp each (explicit
+    # instruction, 2026-12-12), funded by sim_sharpe_ratio's own -2pp in
+    # those same four columns above. Growth left unchanged.
+    # Utilities 5%->7% (explicit instruction, 2026-12-12), funded by
+    # industry_pe/sector_pe's own Utilities -1pp each above.
+    # Growth 4%->6% (explicit instruction, 2026-12-12), same move as
+    # Utilities -- funded by industry_pe/sector_pe's own Growth -1pp
+    # each above.
+    # -2pp everywhere (explicit instruction, 2026-12-12), funding
+    # euler_peg's own +3pp below alongside pe's own -1pp above --
+    # euler_peg's backtest IC came back strong.
+    "peg": ("PEG ratio", 0.03, 0.03, 0.05, 0.04, 0.03),
+    # 0%->3% everywhere (explicit instruction, 2026-12-12): the backtest
+    # confirmed a strong IC for this factor (see eulerpool_peg_rank's own
+    # docstring for the formula), so it moves off the "exists,
+    # contributes nothing yet" floor. Funded by peg's own -2pp and pe's
+    # own -1pp, both above.
+    "euler_peg": ("PEG ratio (Eulerpool forward estimates)", 0.03, 0.03, 0.03, 0.03, 0.03),
     # Growth 1%->4% (explicit instruction, 2026-10-25, IC +0.119 there --
     # one of the strongest readings in that column, previously thin).
     # Funded by growth's own -3pp below. Then 4%->11% (explicit
@@ -2321,7 +2740,9 @@ FACTOR_WEIGHTS = {
     # sim_sharpe_ratio's combined -19pp in Growth (see those two factors'
     # own comments) after 3pp apiece went to earnings_surprise/
     # earnings_pead/exp_revenue_growth/fair_value.
-    "trailing_ps": ("Trailing P/S", 0.01, 0.01, 0.01, 0.11),
+    # Growth 11%->8% (explicit instruction, 2026-12-06), funding
+    # earnings_growth's own Growth 2%->5% below.
+    "trailing_ps": ("Trailing P/S", 0.01, 0.01, 0.01, 0.08, 0.01),
     # Financials/RealEstate/Growth down to 5% (explicit instruction,
     # 2026-10-25: Financials 6%->5%, RealEstate 6%->5%, Growth 7%->5%),
     # funding fcf's own matching gains below.
@@ -2332,25 +2753,36 @@ FACTOR_WEIGHTS = {
     # (explicit instruction, 2026-10-31) to fund short_volume_ratio's new
     # standalone weight below: Standard 4->2, Financials 5->3, Utilities
     # 2->1, RealEstate 5->3, Growth 2->0.
-    "growth": ("Revenue growth", 0.02, 0.03, 0.01, 0.00),
+    # Standard/Biotech 2%->1% (explicit instruction, 2026-12-08), funding
+    # sector_pe's own Standard/Biotech +1pp each above.
+    "growth": ("Revenue growth", 0.01, 0.02, 0.01, 0.00, 0.01),
     # 6%->5% everywhere (explicit instruction, 2026-10-24) -- the other half
     # of sector_rel_strength's funding, see momentum's own comment above.
     # 5%->3% everywhere (explicit instruction, 2026-11-13) -- funds
     # exp_revenue_growth's own flip-to-contrarian +2pp above.
     # 3%->2% everywhere (explicit instruction, 2026-11-15).
-    "earnings_growth": ("Earnings growth", 0.02, 0.02, 0.02, 0.02),
+    # Growth 2%->5% (explicit instruction, 2026-12-06), funded by
+    # trailing_ps's own -3pp above.
+    # Growth 5%->2% (explicit instruction, 2026-12-06, reverting the
+    # earlier 2%->5% move after confirming live Growth IC is flat here
+    # (-0.006, t=-0.11) while trailing_ps -- the factor it was funded
+    # from -- carries a real positive Growth IC; this 3pp instead split
+    # 1pp each to peg/industry_pe/options' own Growth columns below).
+    "earnings_growth": ("Earnings growth", 0.02, 0.02, 0.02, 0.02, 0.02),
     # New factor (explicit instruction, 2026-10-24): sector relative
     # strength vs. market, 60bd trailing, contrarian (see
     # modules.derive.reconcile_sector_relative_strength for the evidence).
     # 2% in every column, funded by trimming momentum 3%->2% and
     # earnings_growth 6%->5% everywhere (1pp each).
-    "sector_rel_strength": ("Sector relative strength vs. market (60bd, contrarian)", 0.02, 0.02, 0.02, 0.02),
+    "sector_rel_strength": ("Sector relative strength vs. market (60bd, contrarian)", 0.02, 0.02, 0.02, 0.02, 0.06),
     # Growth 2%->5% (explicit instruction, 2026-11-15) -- one of the four
     # +3pp destinations for forecast_return/sim_sharpe_ratio's combined
     # -19pp cut in Growth (see those two factors' own comments).
     # -1pp everywhere (explicit instruction, 2026-12-01), funding analyst's
     # own +1pp above.
-    "earnings_surprise": ("Earnings surprise track record (beat/miss history)", 0.01, 0.01, 0.01, 0.04),
+    # Growth 4%->3% (explicit instruction, 2026-12-04), funding roe's own
+    # Growth +1pp below.
+    "earnings_surprise": ("Earnings surprise track record (beat/miss history)", 0.01, 0.01, 0.01, 0.03, 0.01),
     # 2%->3% everywhere (explicit instruction, 2026-10-29, after the short
     # book's worst performers that week clustered around names with a
     # recent positive surprise AND a strongly positive PEAD reading --
@@ -2360,7 +2792,9 @@ FACTOR_WEIGHTS = {
     # analyst's own -1pp above (a largely spent factor, see its comment).
     # Growth 4%->7% (explicit instruction, 2026-11-15) -- same destination
     # set as earnings_surprise's own +3pp above.
-    "earnings_pead": ("Post-earnings-announcement drift (most recent surprise)", 0.04, 0.04, 0.04, 0.07),
+    # -1pp everywhere (explicit instruction, 2026-12-04), funding roe's
+    # own +1pp below.
+    "earnings_pead": ("Post-earnings-announcement drift (most recent surprise)", 0.02, 0.02, 0.02, 0.05, 0.02),
     # 4%->3% (2026-10-24, funded short_interest's +1pp) then 3%->2%
     # everywhere (explicit instruction, 2026-10-25, backed by the backtest
     # rank-IC check showing this as the single worst factor at -0.092 --
@@ -2387,18 +2821,24 @@ FACTOR_WEIGHTS = {
     # Financials/Utilities 5%->6% each (explicit instruction, 2026-11-28),
     # funded by insiders' own -1pp/-1pp below (zeroed out entirely --
     # see that factor's own comment for why).
-    "exp_revenue_growth": ("Eulerpool expected revenue growth (forward consensus, contrarian)", 0.05, 0.06, 0.06, 0.06),
+    "exp_revenue_growth": ("Eulerpool expected revenue growth (forward consensus, contrarian)", 0.06, 0.06, 0.06, 0.06, 0.06),
     # Standard/Utilities/Growth 7%->5% (explicit instruction, 2026-10-25),
     # funding peg's +2pp above -- see peg's own comment.
     # Financials 2%->1% (explicit instruction, 2026-10-25, IC -0.047
     # there) -- the other half of ev_ebitda's funding above.
-    "debt": ("Debt/equity vs. sector average", 0.05, 0.01, 0.05, 0.05),
+    # Standard/Growth 5%->4%, Financials 1%->2% (explicit instruction,
+    # 2026-12-05) -- the parallel opposite-direction move funding peg's
+    # own move to a flat 3% above (Utilities untouched on both sides,
+    # since peg didn't move there either).
+    "debt": ("Debt/equity vs. sector average", 0.04, 0.03, 0.05, 0.04, 0.04),
     # Growth only, trimmed 2%->1% -- covers the last 1pp of insiders' cut
     # below that its own weight couldn't absorb (Growth's insiders was
     # only 1% to begin with). Weak but tested (+0.014 to +0.06), had room.
     # Standard also trimmed 2%->1% (explicit instruction, 2026-10-25),
     # funding peg's new 1% above.
-    "liquidity": ("Quick/current ratio", 0.01, 0.0, 0.0, 0.01),
+    # Financials 0%->1% (explicit instruction, 2026-12-12), funded by
+    # industry_pe's own Financials -1pp above.
+    "liquidity": ("Quick/current ratio", 0.01, 0.01, 0.0, 0.01, 0.01),
     # Financials/Utilities trimmed (3%->1%, 6%->5%) -- explicit
     # instruction: pe_vs_trailing keeps a 2% floor in both rather than
     # being cut to fund earnings_surprise/earnings_pead, so roe pays that
@@ -2408,7 +2848,11 @@ FACTOR_WEIGHTS = {
     # short_interest's own cut below.
     # Utilities 5%->3% (explicit instruction, 2026-10-25), funding
     # eps_trend's own +2pp above.
-    "roe": ("Return on equity", 0.03, 0.01, 0.03, 0.02),
+    # +1pp everywhere (explicit instruction, 2026-12-04), funded by
+    # earnings_pead's own -1pp above.
+    # Growth 3%->4% (explicit instruction, 2026-12-04), funded by
+    # earnings_surprise's own Growth -1pp above.
+    "roe": ("Return on equity", 0.04, 0.04, 0.04, 0.04, 0.02),
     # Cut to help fund earnings_surprise/earnings_pead -- explicit
     # instruction, after confirming live that this factor's own main leg
     # (pctOfFloat) is dead for longs (rho=0.0008, the flattest reading
@@ -2439,7 +2883,7 @@ FACTOR_WEIGHTS = {
     # "analyst"'s own +2pp above. Then 3%->2% everywhere (explicit
     # instruction, 2026-11-18, same day), funding short_volume_ratio's
     # own +1pp below.
-    "short_interest": ("Short interest", 0.02, 0.02, 0.02, 0.02),
+    "short_interest": ("Short interest", 0.02, 0.02, 0.02, 0.02, 0.06),
     # New standalone factor (explicit instruction, 2026-11-13), split out
     # of short_interest_rank's own blend (used to be a 1-of-3 leg there --
     # see that function's own docstring) so its rank-IC can be checked
@@ -2448,7 +2892,7 @@ FACTOR_WEIGHTS = {
     # above (that factor's own backwards/dead IC history, see its
     # comment -- an unrelated factor, deliberately not funded by trimming
     # short_interest itself).
-    "days_to_cover": ("Days to cover short position (contrarian)", 0.01, 0.01, 0.01, 0.01),
+    "days_to_cover": ("Days to cover short position (contrarian)", 0.01, 0.01, 0.01, 0.01, 0.01),
     # New standalone factor (explicit instruction, 2026-10-31), split out
     # of short_interest_rank's own blend (used to be a 1-of-4 leg there --
     # see that function's own docstring) so its rank-IC can be checked
@@ -2457,9 +2901,15 @@ FACTOR_WEIGHTS = {
     # factor is 1% there instead of 2%).
     # 2%->3% everywhere except Utilities (1%->2%) (explicit instruction,
     # 2026-11-18), funded by short_interest's own -1pp above.
-    "short_volume_ratio": ("Short-sale volume ratio (Eulerpool daily tape, contrarian)", 0.03, 0.03, 0.02, 0.03),
-    "sentiment": ("News/social sentiment", 0.01, 0.01, 0.01, 0.01),
-    "institutional": ("Institutional 13F ownership change (QoQ)", 0.02, 0.02, 0.02, 0.05),
+    "short_volume_ratio": ("Short-sale volume ratio (Eulerpool daily tape, contrarian)", 0.03, 0.03, 0.03, 0.03, 0.03),
+    # +1pp everywhere (explicit instruction, 2026-12-05), funded by
+    # fair_value's own -1pp below.
+    # Biotech 5%->4% (explicit instruction, 2026-12-06), funding roa's own
+    # Biotech 0%->1% below.
+    "sentiment": ("News/social sentiment", 0.02, 0.02, 0.04, 0.04, 0.04),
+    # All five columns -1pp (explicit instruction, 2026-12-06), funding
+    # insiders' own 0%->1% below.
+    "institutional": ("Institutional 13F ownership change (QoQ)", 0.01, 0.01, 0.01, 0.04, 0.01),
     # Cut 2pp everywhere (1pp in Growth, which only had 1% to begin with --
     # the last 1pp of ITS cut comes from liquidity instead, see that
     # factor's own comment) to fund short_interest's +2pp above --
@@ -2475,20 +2925,85 @@ FACTOR_WEIGHTS = {
     # Financials/Utilities 1pp it still carried wasn't funding anything
     # better than that. Moved to exp_revenue_growth's own Financials/
     # Utilities columns instead (+1pp each, see that factor's own comment).
-    "insiders": ("Insider open-market buy/sell activity", 0.0, 0.0, 0.0, 0.0),
-    "margin": ("Profit/operating margins", 0.05, 0.0, 0.05, 0.05),
+    #
+    # 0%->1% everywhere (explicit instruction, 2026-12-06), funded by
+    # institutional's own -1pp each above: insiders_rank itself now
+    # inverts its raw reading (see that function's own comment) to trade
+    # it as the contrarian signal the backwards IC above actually showed,
+    # instead of leaving it zeroed out.
+    "insiders": ("Insider open-market buy/sell activity (contrarian)", 0.01, 0.01, 0.01, 0.01, 0.01),
+    # Financials 4%->5% (explicit instruction, 2026-12-11), funded by
+    # sector_pe's own Financials -1pp above.
+    "margin": ("Profit/operating margins", 0.05, 0.05, 0.05, 0.05, 0.02),
     # Growth 2%->5% (explicit instruction, 2026-11-15) -- same destination
     # set as earnings_surprise/earnings_pead/exp_revenue_growth's own +3pp
     # above.
-    "fair_value": ("Eulerpool fair-value upside (independent valuation)", 0.03, 0.03, 0.03, 0.05),
+    # -1pp everywhere (explicit instruction, 2026-12-05), funding
+    # sentiment's own +1pp above.
+    # Growth 3%->1% (explicit instruction, 2026-12-06), funding roa's and
+    # price_to_book's own Growth +1pp each below.
+    "fair_value": ("Eulerpool fair-value upside (independent valuation)", 0.01, 0.01, 0.01, 0.01, 0.01),
     # All five columns 0%->1% (explicit instruction, 2026-11-22), funded
     # by peg's own -1pp above -- first live weight for this factor.
-    "guidance": ("SEC 8-K management guidance (raise/lower/affirm)", 0.01, 0.01, 0.01, 0.01),
+    "guidance": ("SEC 8-K management guidance (raise/lower/affirm)", 0.01, 0.01, 0.01, 0.01, 0.01),
+    # 0% everywhere (new factor, 2026-12-06): modules.options.
+    # collect_option_chain_activity started collecting daily put/call
+    # volume + OI + IV for large-caps a while back, but nothing scored
+    # off it yet. Added here, weighted 0.0, so it shows up on the Scoring
+    # page and its rank-IC can be tracked before any real weight is ever
+    # put behind it -- same "exists, contributes nothing" path insiders
+    # went through first.
+    # Growth 0%->1% (explicit instruction, 2026-12-06), funded by
+    # earnings_growth's own Growth -3pp above (split with peg/
+    # industry_pe) -- first live weight for this factor, in Growth only;
+    # still 0% everywhere else, its rank-IC still being tracked there
+    # (see this entry's own comment above).
+    "options": ("Options sentiment (put/call volume + IV skew, large-cap only)", 0.0, 0.0, 0.0, 0.01, 0.00),
+    # 0%->1% everywhere (new factor, explicit instruction, 2026-12-06),
+    # funded by -1pp each on fair_value/earnings_pead above. See
+    # roa_rank's own docstring for why this is independent of roe_rank.
+    # Biotech additionally moved 0%->1% (explicit instruction, 2026-12-06),
+    # funded by sentiment's own -1pp above -- unlike the other four
+    # columns, Biotech wasn't funded off fair_value/earnings_pead.
+    # Growth additionally moved 1%->2% (explicit instruction, 2026-12-06),
+    # funded by fair_value's own Growth -2pp above (split evenly with
+    # price_to_book's own Growth +1pp just below).
+    # 1%->2% everywhere, 2%->4% Growth (explicit instruction, 2026-12-12),
+    # funded by price_to_book's own full weight moving here below -- a
+    # straight transfer, not a net change to the table's total.
+    # Growth 4%->0% (explicit instruction, 2026-12-12), moved out in full
+    # to eps_volatility's own Growth +4pp above.
+    "roa": ("Return on assets", 0.02, 0.02, 0.02, 0.0, 0.02),
+    # 1%->0% everywhere (explicit instruction, 2026-12-12), moved in full
+    # to roa's own +1pp (Growth +2pp) just above.
+    "price_to_book": ("Price/Book", 0.0, 0.0, 0.0, 0.0, 0.0),
+    # New factor (explicit instruction, 2026-12-13), Financials-only,
+    # funded entirely by fcf's own Financials -3pp below (that column's
+    # full 3% weight, moved here in full, not split) -- see this factor's
+    # own price_to_tangible_book_rank docstring and fcf's own comment for
+    # why priceToFCF was dropped for the sector rather than patched with
+    # a different data source. Financials 3%->6% (2026-12-13, explicit
+    # instruction), funded by pe's own Financials -3pp above -- the same
+    # 3pp that had moved onto fcf, then back onto pe, now lands here
+    # instead, since fcf's own Financials weight is 0 and staying there.
+    "price_to_tangible_book": ("Price/Tangible Book (Financials only)", 0.0, 0.06, 0.0, 0.0, 0.0),
+    # New factor (explicit instruction, 2026-12-13), funded 1pp from
+    # analyst's own -1pp and 1pp from eps_trend's own -1pp (see both
+    # rows' own comments) -- analyst_conviction_rank's own CONTRARIAN
+    # logic (high consensus ranks worst), reused unchanged, just reading
+    # yfinance's own upgrades_downgrades per-firm grade history
+    # (modules.IBApp.get_yf_statements) through
+    # scoring.consensus_score_from_events instead of Eulerpool's
+    # fetch_analyst_grades -- a genuinely second, independently-sourced
+    # read on the same underlying question (is the Street already
+    # bullish), not a duplicate of `analyst`.
+    "analyst_yf": ("Analyst conviction, contrarian -- yfinance", 0.02, 0.02, 0.02, 0.02, 0.02),
 }
 STANDARD_WEIGHTS = {factor: v[1] for factor, v in FACTOR_WEIGHTS.items()}
 FINANCIALS_WEIGHTS = {factor: v[2] for factor, v in FACTOR_WEIGHTS.items()}
 UTILITIES_WEIGHTS = {factor: v[3] for factor, v in FACTOR_WEIGHTS.items()}
 GROWTH_WEIGHTS = {factor: v[4] for factor, v in FACTOR_WEIGHTS.items()}
+BIOTECH_WEIGHTS = {factor: v[5] for factor, v in FACTOR_WEIGHTS.items()}
 
 
 def compute_factor_ranks(
@@ -2500,6 +3015,8 @@ def compute_factor_ranks(
     consensus_scores=None,
     guidance_scores=None,
     institutional_scores=None,
+    option_scores=None,
+    consensus_scores_yf=None,
 ):
     """{factor_key: {symbol: rank}} for every FACTOR_WEIGHTS entry -- the
     exact per-factor ranks score_rows sums into its composite score,
@@ -2513,6 +3030,8 @@ def compute_factor_ranks(
     consensus_scores = consensus_scores or {}
     guidance_scores = guidance_scores or {}
     institutional_scores = institutional_scores or {}
+    option_scores = option_scores or {}
+    consensus_scores_yf = consensus_scores_yf or {}
 
     return {
         "pe": pe_rank(rows),
@@ -2525,11 +3044,13 @@ def compute_factor_ranks(
         "sector_rel_strength": sector_relative_strength_rank(rows),
         "eps_trend": eps_trend_rank(rows),
         "analyst": analyst_conviction_rank(rows, consensus_scores),
+        "analyst_yf": analyst_conviction_rank(rows, consensus_scores_yf),
         "forecast_return": forecast_return_rank(rows),
         "sim_sharpe_ratio": sim_sharpe_ratio_rank(rows),
         "sim_prob_above": sim_prob_above_rank(rows),
         "pe_vs_trailing": pe_vs_trailing_rank(rows),
         "peg": peg_rank(rows),
+        "euler_peg": eulerpool_peg_rank(rows),
         "trailing_ps": trailing_ps_rank(rows),
         "growth": growth_rank(rows),
         "earnings_growth": earnings_growth_rank(rows),
@@ -2548,6 +3069,10 @@ def compute_factor_ranks(
         "margin": margin_rank(rows),
         "fair_value": fair_value_rank(rows, fair_value_scores),
         "guidance": guidance_rank(rows, guidance_scores),
+        "options": options_rank(rows, option_scores),
+        "roa": roa_rank(rows),
+        "price_to_book": price_to_book_rank(rows),
+        "price_to_tangible_book": price_to_tangible_book_rank(rows),
     }
 
 
@@ -2560,6 +3085,8 @@ def score_rows(
     consensus_scores=None,
     guidance_scores=None,
     institutional_scores=None,
+    option_scores=None,
+    consensus_scores_yf=None,
 ):
     """Composite score per (symbol, d) -- lower is better. Every ticker's
     rank on each factor is computed once, across the WHOLE universe in
@@ -2613,6 +3140,8 @@ def score_rows(
         consensus_scores=consensus_scores,
         guidance_scores=guidance_scores,
         institutional_scores=institutional_scores,
+        option_scores=option_scores,
+        consensus_scores_yf=consensus_scores_yf,
     )
     scored = []
     for symbol, d in rows:
@@ -2621,6 +3150,8 @@ def score_rows(
             weights = FINANCIALS_WEIGHTS
         elif is_utilities_sector(sector):
             weights = UTILITIES_WEIGHTS
+        elif is_biotech_sector(sector):
+            weights = BIOTECH_WEIGHTS
         elif is_growth_cohort(d):
             weights = GROWTH_WEIGHTS
         else:
@@ -2646,7 +3177,7 @@ def score_rows(
 RATING_THRESHOLDS = [
     (0.10, "Strong Buy"),
     (0.20, "Buy"),
-    (0.80, "Hold"),
+    (0.80, "Neutral"),
     (0.90, "Sell"),
 ]
 RATING_WORST = "Strong Sell"
