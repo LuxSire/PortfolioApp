@@ -127,11 +127,6 @@ export default function ScoringFormulaTable() {
   const totalIc = factors?.reduce((s, f) => s + (f.ic ?? 0), 0) ?? null
   // Same flat sum, for the IC (1mo) column -- see totalIc's own comment.
   const totalIcMonthly = factors?.reduce((s, f) => s + (f.icMonthly?.ic ?? 0), 0) ?? null
-  // Standard model's weight * each factor's own IC, summed -- how much of
-  // the Standard column's signal is actually backed by a tested factor,
-  // as opposed to the flat factor-count sum above (totalIc) which ignores
-  // weight entirely, or standardTotal above which ignores IC entirely.
-  const standardWeightedIc = factors?.reduce((s, f) => s + f.standardWeight * (f.ic ?? 0), 0) ?? null
   // Per-model IC sums (same "flat sum of each factor's own IC" shape as
   // totalIc above, just read from icByModel instead of the pooled-across-
   // every-model f.ic) -- explicit instruction: the pooled total can hide a
@@ -289,19 +284,6 @@ export default function ScoringFormulaTable() {
                     </td>
                   )
                 })}
-              </tr>
-              <tr>
-                <td
-                  className="col-left"
-                  colSpan={6}
-                  title="Each factor's Standard-column weight times its own IC, summed -- how much of the Standard model's score is actually backed by tested signal, as opposed to the row above (flat IC sum, ignores weight) or the weight-total row (ignores IC entirely)."
-                >
-                  Standard weighted IC (weight × IC, summed)
-                </td>
-                <td className={`num${standardWeightedIc !== null && standardWeightedIc < 0 ? ' bad' : standardWeightedIc !== null && standardWeightedIc > 0 ? ' good' : ''}`}>
-                  {fmtIc(standardWeightedIc)}
-                </td>
-                <td colSpan={3 + IC_MODEL_ORDER.length} />
               </tr>
               {composite && (
                 <tr

@@ -683,6 +683,24 @@ def consensus_score_from_events(grades_by_ticker, today=None):
     return scores
 
 
+def _blend_consensus_scores(a, b):
+    """{ticker: score} -- per-ticker average of two {ticker: score in
+    [-1, 1]} maps (Eulerpool's analyst_consensus_score and yfinance's own
+    consensus_score_from_events leg), whichever side(s) have an entry for
+    that ticker. Split out (2026-12-13) when analyst_yf was merged back
+    into `analyst` -- see analyst_conviction_rank's own call site and
+    FACTOR_WEIGHTS' analyst row for why: the two vendors' scores turned
+    out too correlated (0.79 pairwise rank correlation in the backtest)
+    to justify two separate weighted factors, so this averages them into
+    one signal instead of ranking them as two."""
+    out = {}
+    for t in set(a) | set(b):
+        vals = [v for v in (a.get(t), b.get(t)) if v is not None]
+        if vals:
+            out[t] = statistics.fmean(vals)
+    return out
+
+
 def analyst_consensus_score(grades_file, today=None):
     """{ticker: score in [-1, 1]} -- where sell-side coverage stands RIGHT
     NOW, in aggregate, as opposed to load_analyst_grade_scores' "how has
@@ -2592,9 +2610,13 @@ FACTOR_WEIGHTS = {
     # second, Eulerpool-sourced revision leg (see its own docstring and
     # derive.reconcile_eulerpool_eps_revision), a 25-day lookback rather
     # than yfinance's fixed 30.
-    # -1pp everywhere (explicit instruction, 2026-12-13), funding
-    # analyst_yf's own +1pp below (split with analyst's own -1pp, see
-    # that row's comment).
+    # -1pp everywhere (explicit instruction, 2026-12-13), funding a new
+    # analyst_yf factor's own +1pp (split with analyst's own -1pp). That
+    # factor was merged back into analyst the same day (see analyst's own
+    # comment for the backtest numbers behind the merge) -- this -1pp is
+    # NOT reverted: analyst's own weight absorbed analyst_yf's full
+    # weight instead, so eps_trend stays at its reduced level rather than
+    # the merge undoing this row's own cut too.
     "eps_trend": ("EPS-estimate revision trend", 0.05, 0.05, 0.05, 0.07, 0.07),
     # 1%->0% everywhere (explicit instruction, 2026-10-29): this factor is
     # now just a static 2-year Eulerpool consensus-rating average (its
@@ -2609,14 +2631,23 @@ FACTOR_WEIGHTS = {
     # logic.
     # 2%->3% everywhere (explicit instruction, 2026-12-01), funded by
     # earnings_surprise's own -1pp below.
-    # -1pp everywhere (explicit instruction, 2026-12-13), funding
-    # analyst_yf's own +1pp below (split with eps_trend's own -1pp
-    # above) -- the new factor is the same contrarian consensus-rating
-    # read as this one, just sourced from yfinance's own
-    # upgrades_downgrades grade history instead of Eulerpool's, so the
-    # funding split evenly between this factor and eps_trend rather than
-    # coming entirely from this one.
-    "analyst": ("Analyst conviction (contrarian)", 0.02, 0.02, 0.02, 0.02, 0.02),
+    # -1pp everywhere (explicit instruction, 2026-12-13), funding a new
+    # analyst_yf factor's own +1pp (split with eps_trend's own -1pp
+    # above) -- yfinance's own upgrades_downgrades grade history,
+    # through the same CONTRARIAN consensus-rating logic as this one.
+    # MERGED BACK (explicit instruction, same date) after the backtest
+    # showed the two were never worth separating: overall IC 0.018
+    # (analyst) vs. 0.014 (analyst_yf), both far short of significant
+    # (|t| < 0.5 either way, n=12-16 weeks), and a 0.79 pairwise rank
+    # correlation between them -- confirming they measure essentially
+    # the same thing from two vendors, not two independent signals. +1pp
+    # back here (0.03->0.04, eps_trend's own -1pp from above is NOT
+    # reverted -- see that row's own comment) folds analyst_yf's full
+    # weight into this single factor instead: analyst_conviction_rank now
+    # reads a per-ticker average of Eulerpool's and yfinance's own
+    # consensus scores (whichever is/are present) rather than ranking
+    # two separate, highly-correlated columns.
+    "analyst": ("Analyst conviction (contrarian)", 0.04, 0.04, 0.04, 0.04, 0.04),
     # Growth 19%->16% (explicit instruction, 2026-10-25), funding
     # ev_ebitda's own +3pp in Growth above.
     # +2pp everywhere (explicit instruction, 2026-11-07), funded by
@@ -2987,18 +3018,17 @@ FACTOR_WEIGHTS = {
     # 3pp that had moved onto fcf, then back onto pe, now lands here
     # instead, since fcf's own Financials weight is 0 and staying there.
     "price_to_tangible_book": ("Price/Tangible Book (Financials only)", 0.0, 0.06, 0.0, 0.0, 0.0),
-    # New factor (explicit instruction, 2026-12-13), funded 1pp from
-    # analyst's own -1pp and 1pp from eps_trend's own -1pp (see both
-    # rows' own comments) -- analyst_conviction_rank's own CONTRARIAN
-    # logic (high consensus ranks worst), reused unchanged, just reading
-    # yfinance's own upgrades_downgrades per-firm grade history
-    # (modules.IBApp.get_yf_statements) through
-    # scoring.consensus_score_from_events instead of Eulerpool's
-    # fetch_analyst_grades -- a genuinely second, independently-sourced
-    # read on the same underlying question (is the Street already
-    # bullish), not a duplicate of `analyst`.
-    "analyst_yf": ("Analyst conviction, contrarian -- yfinance", 0.02, 0.02, 0.02, 0.02, 0.02),
 }
+# analyst_yf: added as its own factor (2026-12-13, funded 1pp from
+# analyst and 1pp from eps_trend) -- yfinance's own upgrades_downgrades
+# per-firm grade history through the same analyst_conviction_rank
+# CONTRARIAN logic as `analyst`, reading Eulerpool's own
+# fetch_analyst_grades. Merged back into `analyst` the SAME DAY once the
+# backtest showed the two weren't worth separating: 0.79 pairwise rank
+# correlation, both IC readings far short of significant (see analyst's
+# own FACTOR_WEIGHTS comment for the numbers) -- analyst_conviction_rank
+# now blends both vendors' consensus scores per ticker instead of
+# ranking them as two separate columns.
 STANDARD_WEIGHTS = {factor: v[1] for factor, v in FACTOR_WEIGHTS.items()}
 FINANCIALS_WEIGHTS = {factor: v[2] for factor, v in FACTOR_WEIGHTS.items()}
 UTILITIES_WEIGHTS = {factor: v[3] for factor, v in FACTOR_WEIGHTS.items()}
@@ -3043,8 +3073,7 @@ def compute_factor_ranks(
         "momentum": momentum_rank(rows),
         "sector_rel_strength": sector_relative_strength_rank(rows),
         "eps_trend": eps_trend_rank(rows),
-        "analyst": analyst_conviction_rank(rows, consensus_scores),
-        "analyst_yf": analyst_conviction_rank(rows, consensus_scores_yf),
+        "analyst": analyst_conviction_rank(rows, _blend_consensus_scores(consensus_scores, consensus_scores_yf)),
         "forecast_return": forecast_return_rank(rows),
         "sim_sharpe_ratio": sim_sharpe_ratio_rank(rows),
         "sim_prob_above": sim_prob_above_rank(rows),

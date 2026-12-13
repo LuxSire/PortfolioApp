@@ -20,7 +20,18 @@ import BacktestingView from './pages/BacktestingView'
 import MathsView from './pages/MathsView'
 import AssetsView from './pages/AssetsView'
 
-const TABS = [
+// VITE_SCREENER_ONLY=1 (see .env / the screener-only build) means this
+// frontend is pointed at screener_server.py -- no IB Gateway connection
+// at all, so the two tabs that are nothing BUT live IB state (Positions'
+// own streamed quotes/holdings, Trades' today's-fills) have nothing to
+// show and are dropped in this mode. Portfolio stays -- its own data
+// (portfolio_performance.json) is a Flex-Query snapshot synced in at
+// build/predev time same as every other static file, not a live IB
+// Gateway read, so it still has something to show. Default (unset) keeps
+// every tab, same as always.
+const SCREENER_ONLY = import.meta.env.VITE_SCREENER_ONLY === '1'
+
+const ALL_TABS = [
   { key: 'positions', label: 'Positions' },
   { key: 'trades', label: 'Trades' },
   { key: 'portfolio', label: 'Portfolio' },
@@ -40,8 +51,10 @@ const TABS = [
   { key: 'assets', label: 'Assets' },
 ]
 
+const TABS = SCREENER_ONLY ? ALL_TABS.filter((t) => t.key !== 'positions' && t.key !== 'trades') : ALL_TABS
+
 export default function App() {
-  const [tab, setTab] = useState('positions')
+  const [tab, setTab] = useState(SCREENER_ONLY ? 'portfolio' : 'positions')
   const contentRef = useRef(null)
   const tabLabel = TABS.find((t) => t.key === tab)?.label ?? tab
 
@@ -66,8 +79,8 @@ export default function App() {
 
       <div className="tab-content" ref={contentRef}>
       {tab === 'screener' && <ScreenerView />}
-      {tab === 'positions' && <PositionsView />}
-      {tab === 'trades' && <TradesView />}
+      {tab === 'positions' && !SCREENER_ONLY && <PositionsView />}
+      {tab === 'trades' && !SCREENER_ONLY && <TradesView />}
       {tab === 'portfolio' && <PortfolioView />}
       {tab === 'factsheet' && <FactsheetView />}
       {tab === 'news' && <NewsView />}

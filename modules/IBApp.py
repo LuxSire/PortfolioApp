@@ -1164,8 +1164,8 @@ class IBApp:
             # tier map (scoring._GRADE_TIER_SCORE) covers both sources.
             try:
                 udg = yt.upgrades_downgrades
+                events = []
                 if udg is not None and not udg.empty:
-                    events = []
                     for ts, r in udg.iterrows():
                         grade = str(r.get("ToGrade") or "")
                         grade = {
@@ -1181,8 +1181,11 @@ class IBApp:
                             "grading_company": str(firm),
                             "new_grade": grade,
                         })
-                    if events:
-                        out["upgradesDowngrades"] = events
+                # Always set, even [] for a ticker with no grade history at
+                # all -- distinguishes "fetched, genuinely none" from
+                # "never fetched" for main.download's own one-time
+                # backfill condition (checks key presence, not truthiness).
+                out["upgradesDowngrades"] = events
             except Exception as e:
                 logging.info(f"get_yf_statements: {symbol} upgradesDowngrades failed: {e}")
             return symbol, out

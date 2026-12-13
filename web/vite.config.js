@@ -3,8 +3,11 @@ import react from '@vitejs/plugin-react'
 
 // ib_server.py's own default port -- see ibStream.js's own IB_STREAM_URL
 // etc. comment on why this is duplicated rather than imported (this file
-// runs under Node, not the browser bundle).
-const IB_SERVER_URL = 'http://localhost:8765'
+// runs under Node, not the browser bundle). Same VITE_SCREENER_ONLY=1
+// switch as ibStream.js/App.jsx: proxy to screener_server.py's 8767
+// instead when set, rather than a second env var.
+const SCREENER_ONLY = process.env.VITE_SCREENER_ONLY === '1'
+const IB_SERVER_URL = `http://localhost:${SCREENER_ONLY ? 8767 : 8765}`
 
 // Every file `npm run dev`'s own predev hook (see package.json's
 // sync-data script) copies into public/ once at startup -- proxied to
@@ -17,6 +20,13 @@ const IB_SERVER_URL = 'http://localhost:8765'
 // build`: a built dist/ is a static snapshot with no dev server behind
 // it to proxy through, so that still bakes in whatever sync-data copied
 // at build time.
+// screener_server.py never serves these -- no IB Gateway connection to
+// populate them -- and Positions/Trades (the only tabs that read them)
+// are dropped in this mode anyway, so don't proxy them to it (ib_server.py
+// gets all of them as usual). portfolio_performance.json stays proxied --
+// Portfolio's own tab stays in this mode (see App.jsx's SCREENER_ONLY) and
+// reads it as a plain synced static file, not a live IB read.
+const PORTFOLIO_ONLY_PATHS = new Set(['/trades.json', '/cash.json', '/l2_depth.json'])
 const STATIC_DATA_PATHS = [
   '/sorted_screen.csv',
   '/raw_data.json',
@@ -35,8 +45,9 @@ const STATIC_DATA_PATHS = [
   '/recommendations.json',
   '/backtest.json',
   '/cash.json',
+  '/l2_depth.json',
   '/ARKK_HOLDINGS.csv',
-]
+].filter((path) => !SCREENER_ONLY || !PORTFOLIO_ONLY_PATHS.has(path))
 
 // https://vite.dev/config/
 export default defineConfig({
