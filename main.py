@@ -389,11 +389,13 @@ from modules.scoring import (
     add_avg_liquidity_ratio,
     add_target_upside,
     analyst_consensus_score,
+    consensus_score_from_events,
     clamp_eps_revision,
     load_fair_value_scores,
     load_guidance_scores,
     load_insider_scores,
     load_institutional_scores,
+    load_option_sentiment_scores,
     load_sentiment_scores,
     load_short_interest_scores,
     most_recent_completed_trading_day,
@@ -405,6 +407,7 @@ from modules.scoring import (
 from modules.chatbot import answer_question
 from modules.finra import SHORT_INTEREST_FILE, fetch_short_interest
 from modules.options import OPTION_CHAIN_ACTIVITY_FILE, collect_option_chain_activity
+from modules.l2_depth import L2_DEPTH_FILE, collect_market_depth
 from modules.simulations import run_iter as run_eps_simulations_iter
 from modules.portfolio_optimizer import build_target_portfolio
 from modules.sector_groups import get_sector_group
@@ -424,18 +427,25 @@ from modules.sec_edgar import (
     summarize_guidance,
 )
 from modules.eulerpool import (
+    CASHFLOW_FILE,
     EPS_ESTIMATES_FILE,
     FAIR_VALUE_FILE,
     FORWARD_EPS_FILE,
+    FORWARD_EPS_HISTORY_FILE,
     GRADES_FILE,
+    INCOME_STATEMENT_FILE,
+    QUARTERLY_INCOME_STATEMENT_FILE,
     REIT_FFO_FILE,
     REVENUE_ESTIMATES_FILE,
     SHORT_VOLUME_FILE,
     TRANSCRIPTS_FILE,
     fetch_analyst_grades,
+    fetch_cashflow_statements,
     fetch_eps_estimates,
     fetch_fair_values,
     fetch_forward_eps,
+    fetch_income_statement_quarterly,
+    fetch_income_statements,
     fetch_reit_ffo,
     fetch_short_volume,
     fetch_transcripts,
@@ -535,10 +545,12 @@ NEWS_SENTIMENT_FILE = os.path.join(OUTPUT_DIR, "news_sentiment.json")
 NEWS_FILE = os.path.join(IB_DIR, "news.json")
 SIMULATIONS_FILE = os.path.join(OUTPUT_DIR, "simulations.json")
 TARGET_PORTFOLIO_FILE = os.path.join(OUTPUT_DIR, "target_portfolio.json")
-# Same optimiser, Financial Services + Healthcare + Real Estate sector
-# groups excluded.
+# Same optimiser, Real Estate sector group AND the Growth cohort (see
+# scoring.is_growth_cohort) excluded. Changed from {"Financial Services",
+# "Healthcare", "Real Estate"} to just Real Estate + growth cohort,
+# explicit instruction 2026-12-10.
 TARGET_PORTFOLIO_EX_FILE = os.path.join(OUTPUT_DIR, "target_portfolio_ex.json")
-TARGET_PORTFOLIO_EX_GROUPS = {"Financial Services", "Healthcare", "Real Estate"}
+TARGET_PORTFOLIO_EX_GROUPS = {"Real Estate"}
 # Dated screen snapshots (sorted_screen <YYYYMMDD>.csv) the backtest scores
 # forward against IB's daily bars -- see modules/backtest.py.
 HISTORY_DIR = os.path.join(OUTPUT_DIR, "history")
@@ -610,6 +622,16 @@ COUNTRY_OVERRIDE_TICKERS = {
 
 FIELDNAMES = [
     "ticker", "name", "sector", "forwardPE", "forwardEps", "epsCurrentYear", "trailingPE", "trailingPS", "pegRatio", "priceToFCF",
+    # trailingPE's own numerator (derive.reconcile_trailing_eps) -- never
+    # listed here despite three separate write sites, the same "scoring
+    # never reads it directly, only CSV persistence was missing" gap
+    # caught and fixed for priceToBook/priceToTangibleBook (2026-12-13).
+    "trailingEps",
+    # marketCap/freeCashflow -- kept on the row (not just folded into
+    # priceToFCF) so derive.reconcile_price_to_fcf can blend the
+    # yfinance freeCashflow leg with SEC/Eulerpool's own legs and
+    # recompute priceToFCF from the blend. See that function's docstring.
+    "marketCap", "freeCashflow",
     # Per-share book value -- feeds modules.simulations' own fundamental
     # price floor (BOOK_VALUE_FLOOR_MULTIPLE).
     "bookValue",
@@ -621,7 +643,21 @@ FIELDNAMES = [
     # earningsMarginDelta is what earnings_growth_rank actually scores on
     # (see derive.earnings_margin_delta) -- YoY net-margin change per share.
     "earningsMarginDelta", "earningsMarginDeltaSource",
-    "returnOnEquity", "profitMargins", "revenuePerShare", "operatingMargins", "grossMargins", "price",
+    "returnOnEquity", "returnOnAssets", "profitMargins", "revenuePerShare", "operatingMargins", "grossMargins", "price",
+    # Per-share book value's own multiple -- yfinance's own .info field,
+    # passed through same as bookValue above. Was never in
+    # _INFO_PASSTHROUGH or here despite roa_rank/price_to_book_rank
+    # (modules.scoring) reading returnOnAssets/priceToBook all along --
+    # both factors scored every ticker as "missing" since they were
+    # added. Fixed here, explicit instruction 2026-12-12 (user noticed
+    # the weekly IC for both was always empty).
+    "priceToBook",
+    # Financials-only substitute for priceToFCF (modules.derive.
+    # reconcile_price_to_tangible_book) -- same "must be in FIELDNAMES or
+    # price_to_tangible_book_rank sees it as missing for every ticker"
+    # bug just fixed for priceToBook above, caught this time before a
+    # live recalc was trusted rather than after.
+    "priceToTangibleBook", "ebitdaMargins",
     # yfinance statement cross-check figures (modules.derive.statement_metrics,
     # from raw_yf_statements.json) -- used by the revenueGrowth / earningsGrowth
     # reconciles and available to the Simulations forward-EPS anchor.
@@ -689,6 +725,15 @@ SCREEN_ONLY_FIELDNAMES = [
     # numberOfAnalystOpinions -- this is what coverage currently THINKS,
     # not what price they think it's worth.
     "analystConsensus",
+    # yfinance's OWN [-1, 1] aggregate sell-side stance (2026-12-13) --
+    # same most-recent-grade-per-firm averaging as analystConsensus just
+    # above, but from yfinance's own upgrades_downgrades grade history
+    # instead of Eulerpool's (scoring.analyst_yf's own leg) -- a second,
+    # independently-sourced read on the same "is the Street bullish"
+    # question, archived so modules/backtest.py can reconstruct this
+    # factor's own IC from future dated snapshots the same way
+    # analystConsensus already lets it.
+    "analystConsensusYf",
     # simulations.json's own simReturn (see write_sorted_screen_csv's own
     # comment on the _mc_data merge above) -- was already merged into each
     # row dict at write time but never actually persisted to the CSV
@@ -714,6 +759,18 @@ SCREEN_ONLY_FIELDNAMES = [
     # scores (see _with_short_interest's own comment on these four) --
     # same "only helps going forward" caveat.
     "sentimentScore", "institutionalScore", "fairValueUpside", "guidanceDirection",
+    # Same "only helps going forward" gap/fix, for options_rank's own
+    # option_scores (modules.scoring.load_option_sentiment_scores) --
+    # added so modules.backtest.factor_rank_ic can start accumulating a
+    # real rank-IC for the options factor from here on, instead of every
+    # archived week coming back with no options rank to reconstruct at
+    # all (explicit instruction, 2026-12-06).
+    "optionScore",
+    # eps_trend_rank's second, Eulerpool-sourced revision leg (see
+    # derive.reconcile_eulerpool_eps_revision) -- only helps GOING FORWARD,
+    # same caveat as every other field in this list: an archived week
+    # from before this column existed just won't have it.
+    "eulerEpsRevision0y", "eulerEpsRevision1y",
 ]
 # sorted_screen.csv shows sector last instead of right after name.
 SCREEN_FIELDNAMES = [f for f in FIELDNAMES if f != "sector"] + SCREEN_ONLY_FIELDNAMES + ["sector"]
@@ -1423,6 +1480,10 @@ IB_HOURLY_HISTORY_CLIENT_ID = 8
 # "distinct clientId per direct connection" reasoning as the two above.
 IB_OPTIONS_CLIENT_ID = 9
 
+# Separate id again for download_l2_depth's own direct connection -- same
+# "distinct clientId per direct connection" reasoning as the three above.
+IB_L2_DEPTH_CLIENT_ID = 10
+
 
 async def refresh_ib_daily_history(app, tickers=None, overwrite=False, duration="3 M", force=False):
     """Connects `app` to IB Gateway (if it isn't already) just long enough
@@ -1831,9 +1892,19 @@ def download(tickers=None):
     # least once past this point, this clause is permanently a no-op --
     # left in rather than removed, since it costs nothing and protects
     # the next such addition too.
+    # upgradesDowngrades is the SAME kind of one-time backfill condition
+    # as earningsDates above (2026-12-13, analyst_yf's own leg) -- a
+    # ticker with no grade history at all (never had an upgrade/downgrade
+    # on record, which does happen for a thin-coverage name) is
+    # indistinguishable here from one that just hasn't been refetched
+    # since this key was added; both get one extra fetch, which is cheap
+    # (same yf.Ticker object as every other statement call) and
+    # self-limiting once every cached entry has upgradesDowngrades or has
+    # been confirmed to have none.
     stmt_stale = us if explicit else [
         t for t in us
         if "earningsDates" not in (raw_stmts.get(t) or {})
+        or "upgradesDowngrades" not in (raw_stmts.get(t) or {})
         or not is_fresh((raw_stmts.get(t) or {}).get("_fetchedAt"), STATEMENTS_FRESH_HOURS)
     ]
     print(f"  statements: {len(stmt_stale)} to fetch (of {len(us)} US-domiciled)")
@@ -1917,15 +1988,38 @@ def recalc(fresh_momentum=False, force_prices=False):
     # BEFORE reconcile_eps_volatility/reconcile_forward_eps below since
     # both are independent of it, but keeping the "most foundational
     # figure first" ordering this function already uses elsewhere.
-    derive.reconcile_trailing_eps(data, _raw_stmts, _xbrl)
+    derive.reconcile_trailing_eps(data, _raw_stmts, _xbrl, _load_json_or_empty(QUARTERLY_INCOME_STATEMENT_FILE))
     derive.reconcile_revenue_growth(data, _xbrl)
-    derive.reconcile_earnings_growth(data, _xbrl)
+    # earningsGrowth's Eulerpool leg (fy_diluted_eps_growth) -- full fiscal-
+    # year diluted EPS comparison, same discipline as the SEC leg, averaged
+    # in only when both already give a clean (non-turnaround) rate.
+    derive.reconcile_earnings_growth(data, _xbrl, _load_json_or_empty(INCOME_STATEMENT_FILE))
+    # roe/roa/priceToBook blended with SEC's own filed netIncome/totalAssets/
+    # stockholdersEquity/dilutedShares (Eulerpool's own balance sheet is too
+    # stale for those three); profitMargins/operatingMargins blended 3-way
+    # (yfinance/SEC/Eulerpool) -- see derive.reconcile_sec_fundamentals.
+    derive.reconcile_sec_fundamentals(data, _xbrl, _load_json_or_empty(INCOME_STATEMENT_FILE))
+    # quickRatio/currentRatio blended 50/50 with SEC's own filed
+    # assetsCurrent/liabilitiesCurrent/inventory -- Eulerpool excluded,
+    # same stale-balance-sheet reasoning as roe/roa/priceToBook above.
+    derive.reconcile_liquidity(data, _xbrl)
+    # priceToFCF/freeCashflow blended 2-way (yfinance/Eulerpool) -- see
+    # derive.reconcile_price_to_fcf for why SEC's own leg was tried and
+    # dropped, and why Financial Services is excluded entirely.
+    derive.reconcile_price_to_fcf(data, _load_json_or_empty(CASHFLOW_FILE))
+    # priceToTangibleBook -- Financials-only substitute for priceToFCF
+    # (see fcf_rank's own FACTOR_WEIGHTS comment), SEC-only
+    # (stockholdersEquity - goodwill - intangibleAssets).
+    derive.reconcile_price_to_tangible_book(data, _xbrl)
     derive.reconcile_eps_volatility(
         data, _xbrl, _raw_stmts, _load_json_or_empty(EPS_ESTIMATES_FILE)
     )
     derive.reconcile_forward_eps(
         data, _load_json_or_empty(FORWARD_EPS_FILE), _load_json_or_empty(REVENUE_ESTIMATES_FILE), _xbrl
     )
+    # eps_trend_rank's second, Eulerpool-sourced revision leg -- see that
+    # function's own docstring and derive.reconcile_eulerpool_eps_revision.
+    derive.reconcile_eulerpool_eps_revision(data, _load_json_or_empty(FORWARD_EPS_HISTORY_FILE))
     # Equity REITs: FFO per share replaces GAAP EPS as the earnings basis
     # (see derive.reconcile_reit_ffo) -- after forwardEps is final, before PEG.
     derive.reconcile_reit_ffo(data, _load_json_or_empty(REIT_FFO_FILE))
@@ -2011,7 +2105,19 @@ def write_sorted_screen_csv(data):
     short_interest_scores = load_short_interest_scores(SHORT_INTEREST_FILE, RAW_DATA_FILE, SHORT_VOLUME_FILE)
     fair_value_scores = load_fair_value_scores(FAIR_VALUE_FILE)
     consensus_scores = analyst_consensus_score(GRADES_FILE)
+    # analyst_yf's own leg -- yfinance's own upgrades_downgrades grade
+    # history, already on disk in RAW_STATEMENTS_FILE (modules.IBApp.
+    # get_yf_statements), through the same consensus_score_from_events
+    # core analyst_consensus_score itself now wraps (modules.scoring,
+    # 2026-12-13) -- no separate fetch/file needed, reuses what the
+    # normal yfinance statements pass already pulled.
+    _raw_stmts_for_grades = _load_json_or_empty(RAW_STATEMENTS_FILE)
+    consensus_scores_yf = consensus_score_from_events({
+        t: entry.get("upgradesDowngrades") or []
+        for t, entry in _raw_stmts_for_grades.items()
+    })
     guidance_scores = load_guidance_scores(GUIDANCE_SIGNAL_FILE)
+    option_scores = load_option_sentiment_scores(OPTION_CHAIN_ACTIVITY_FILE)
 
     # Inject the two simulations.json return estimates into each row dict so
     # forecast_return_rank can read them directly -- that factor is an
@@ -2050,7 +2156,11 @@ def write_sorted_screen_csv(data):
     rows = [(s, {**d, **_mc_data[s]} if s in _mc_data else d) for s, d in rows]
 
     scored = sorted(
-        score_rows(rows, sentiment_scores, insider_scores, short_interest_scores, fair_value_scores, consensus_scores, guidance_scores, institutional_scores),
+        score_rows(
+            rows, sentiment_scores, insider_scores, short_interest_scores, fair_value_scores,
+            consensus_scores, guidance_scores, institutional_scores, option_scores,
+            consensus_scores_yf=consensus_scores_yf,
+        ),
         key=lambda item: item[2],
     )
     n = len(scored)
@@ -2088,6 +2198,7 @@ def write_sorted_screen_csv(data):
             "shortChangePercent": si.get("changePercent"),
             "shortVolumeRatio": si.get("shortVolumeRatio"),
             "analystConsensus": consensus_scores.get(symbol),
+            "analystConsensusYf": consensus_scores_yf.get(symbol),
             # Same gap/fix as the four fields above and simReturn/
             # probAboveCurrentPrice below -- each of these four was already
             # computed into sentiment_scores/institutional_scores/
@@ -2101,6 +2212,7 @@ def write_sorted_screen_csv(data):
             "institutionalScore": institutional_scores.get(symbol),
             "fairValueUpside": fair_value_scores.get(symbol),
             "guidanceDirection": guidance_scores.get(symbol),
+            "optionScore": option_scores.get(symbol),
         }
 
     fieldnames = SCREEN_FIELDNAMES + ["score", "rating"]
@@ -2430,6 +2542,49 @@ def _today_already_collected():
     return today in store
 
 
+async def _download_l2_depth_async():
+    app = IBApp()
+    await app.connect_async(client_id=IB_L2_DEPTH_CLIENT_ID)
+    try:
+        await collect_market_depth(app)
+    finally:
+        app.ib.disconnect()
+
+
+def _l2_depth_already_collected_today():
+    try:
+        with open(L2_DEPTH_FILE) as f:
+            store = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return False
+    today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    return today in store
+
+
+def download_l2_depth(force=False):
+    """Snapshots aggregated Level II market depth (see modules.l2_depth.
+    collect_market_depth) for every stock currently held in the IB
+    Gateway account -- same "own module, own direct connection, best-
+    effort" shape as download_options above. Not part of `python main.py
+    all` for now, same reasoning as download_options (a research input,
+    not required for anything that scores today) -- run it on its own via
+    `python main.py l2depth` (`l2depth overwrite` to force).
+
+    Self-gated on today's date already being in L2_DEPTH_FILE, same
+    once-a-day convention as download_options' own
+    _today_already_collected."""
+    if not force and _l2_depth_already_collected_today():
+        print(f"L2 depth already collected today -- skipping (see {L2_DEPTH_FILE})")
+        return
+    if not _ib_gateway_reachable():
+        print("IB Gateway not reachable at 127.0.0.1:4001 -- skipping L2 depth collection")
+        return
+    try:
+        asyncio.run(_download_l2_depth_async())
+    except Exception as exc:
+        print(f"L2 depth collection failed, skipping: {exc!r}")
+
+
 def download_form4(force=False):
     """Fetches SEC EDGAR Form 4 insider-transaction filings (see
     sec_edgar.fetch_form4) for the ENTIRE scored universe (every ticker in
@@ -2496,7 +2651,7 @@ EULERPOOL_ALL_MAX_AGE_DAYS = 2
 
 
 def download_eulerpool():
-    """Fetches all five of Eulerpool's own per-ticker datasets for the
+    """Fetches all seven of Eulerpool's own per-ticker datasets for the
     ENTIRE scored universe (explicit instruction: same widened scope as
     download_form4/download_xbrl/download_13f, not just RATED_FOR_EXTRAS):
 
@@ -2538,8 +2693,27 @@ def download_eulerpool():
          unpredictability). The SAME get_estimates call also writes
          REVENUE_ESTIMATES_FILE (past-actual revenue, same shape) -- step
          3's eulerRevGrowth0y above is the only consumer of that one.
+      6. Annual cash-flow statements (modules.eulerpool.
+         fetch_cashflow_statements) -- feeding modules.derive.
+         reconcile_price_to_fcf's Eulerpool leg (explicit instruction,
+         2026-12-13: blend priceToFCF/freeCashflow 3-way with SEC XBRL
+         and Eulerpool when Eulerpool has coverage, 2-way otherwise --
+         Eulerpool's cashflow statement has no point-in-time archive, so
+         every HISTORICAL backtest week naturally falls back to 2-way).
+      7. Annual AND quarterly income statements (modules.eulerpool.
+         fetch_income_statements/fetch_income_statement_quarterly) --
+         the annual leg feeds modules.derive.reconcile_sec_fundamentals'
+         Eulerpool leg for profitMargins/operatingMargins (2026-12-13: a
+         3-way blend with yfinance and SEC XBRL, Financial Services
+         excluded -- see that function's own docstring), and also
+         reconcile_earnings_growth's own Eulerpool leg for earningsGrowth
+         (fy_diluted_eps_growth, full fiscal year vs. full fiscal year).
+         The quarterly leg feeds reconcile_trailing_eps's own Eulerpool
+         leg for trailingPE (_euler_trailing_eps, a trailing-4-quarter
+         diluted EPS sum averaged into the yfinance-based one once that's
+         already clean).
 
-    Explicit instruction: ALL FIVE now share ONE blanket 1-day cooldown
+    Explicit instruction: ALL SEVEN now share ONE blanket 1-day cooldown
     (EULERPOOL_ALL_MAX_AGE_DAYS) at this function's own entry point,
     keyed off GRADES_FILE's mtime (the one file every prior run always
     touches) -- if Eulerpool data of ANY kind was downloaded within the
@@ -2575,6 +2749,9 @@ def download_eulerpool():
     fetch_forward_eps(tickers, out_file=FORWARD_EPS_FILE)
     fetch_short_volume(tickers, out_file=SHORT_VOLUME_FILE)
     fetch_eps_estimates(tickers, out_file=EPS_ESTIMATES_FILE, revenue_out_file=REVENUE_ESTIMATES_FILE)
+    fetch_cashflow_statements(tickers, out_file=CASHFLOW_FILE)
+    fetch_income_statements(tickers, out_file=INCOME_STATEMENT_FILE)
+    fetch_income_statement_quarterly(tickers, out_file=QUARTERLY_INCOME_STATEMENT_FILE)
     # Approximate FFO per share for the equity REITs (net income + D&A) -- explicit
     # instruction, see derive.reconcile_reit_ffo.
     reit_tickers = _equity_reit_tickers()
@@ -2603,6 +2780,39 @@ def download_eulerpool_eps():
         print(f"No existing {SORTED_SCREEN_CSV} yet; run `python main.py all` first")
         return
     fetch_forward_eps(tickers, out_file=FORWARD_EPS_FILE)
+
+
+def download_eulerpool_cashflow():
+    """ONLY Eulerpool's annual cash-flow statements (modules.eulerpool.
+    fetch_cashflow_statements -> CASHFLOW_FILE) for the whole scored
+    universe -- none of the other five datasets, same "its own narrow
+    step" shape as download_eulerpool_eps right above, and for the same
+    reason (feedback_no_unprompted_long_running_fetches.md: a one-time
+    backfill for a single new dataset should never re-trigger a refetch
+    of five already-fresh ones via download_eulerpool's blanket step).
+    Run via `python main.py eulerpoolcashflow`."""
+    tickers = load_all_tickers(SORTED_SCREEN_CSV)
+    if not tickers:
+        print(f"No existing {SORTED_SCREEN_CSV} yet; run `python main.py all` first")
+        return
+    fetch_cashflow_statements(tickers, out_file=CASHFLOW_FILE)
+
+
+def download_eulerpool_income():
+    """ONLY Eulerpool's annual AND quarterly income statements
+    (modules.eulerpool.fetch_income_statements -> INCOME_STATEMENT_FILE,
+    fetch_income_statement_quarterly -> QUARTERLY_INCOME_STATEMENT_FILE)
+    for the whole scored universe -- same "its own narrow step" shape as
+    download_eulerpool_cashflow right above, for the same reason. Both
+    share this one step/CLI mode (one dataset category, income
+    statements, just two granularities) rather than splitting into two
+    commands. Run via `python main.py eulerpoolincome`."""
+    tickers = load_all_tickers(SORTED_SCREEN_CSV)
+    if not tickers:
+        print(f"No existing {SORTED_SCREEN_CSV} yet; run `python main.py all` first")
+        return
+    fetch_income_statements(tickers, out_file=INCOME_STATEMENT_FILE)
+    fetch_income_statement_quarterly(tickers, out_file=QUARTERLY_INCOME_STATEMENT_FILE)
 
 
 # Deliberately its OWN standalone step, NOT folded into download_eulerpool's
@@ -2822,19 +3032,23 @@ def download_target_portfolio():
     portfolio_optimizer.py) over the current recommendations.json and
     simulations.json and writes TARGET_PORTFOLIO_FILE (the full universe)
     plus TARGET_PORTFOLIO_EX_FILE (a variant with the sector groups in
-    TARGET_PORTFOLIO_EX_GROUPS -- Financial Services, Healthcare, Real
-    Estate -- excluded; TargetView switches between the two). Zero network
-    calls -- purely computes from files already on disk. Run via `python
-    main.py target`, or called automatically at the end of `all`,
-    `prices`, and `rescore` pipelines so TargetView always reflects the
-    latest screener and simulation state."""
+    TARGET_PORTFOLIO_EX_GROUPS -- Real Estate -- excluded, AND the Growth
+    cohort (scoring.is_growth_cohort) excluded; TargetView switches
+    between the two). Zero network calls -- purely computes from files
+    already on disk. Run via `python main.py target`, or called
+    automatically at the end of `all`, `prices`, and `rescore` pipelines
+    so TargetView always reflects the latest screener and simulation
+    state."""
     variants = [
-        (TARGET_PORTFOLIO_FILE, None),
-        (TARGET_PORTFOLIO_EX_FILE, TARGET_PORTFOLIO_EX_GROUPS),
+        (TARGET_PORTFOLIO_FILE, None, False),
+        (TARGET_PORTFOLIO_EX_FILE, TARGET_PORTFOLIO_EX_GROUPS, True),
     ]
-    for path, exclude in variants:
+    for path, exclude, exclude_growth in variants:
         try:
-            result = build_target_portfolio(RECOMMENDATIONS_FILE, SIMULATIONS_FILE, exclude_groups=exclude)
+            result = build_target_portfolio(
+                RECOMMENDATIONS_FILE, SIMULATIONS_FILE,
+                exclude_groups=exclude, exclude_growth_cohort=exclude_growth,
+            )
         except Exception as exc:
             print(f"target portfolio optimiser failed ({os.path.basename(path)}): {exc}")
             continue
@@ -2857,8 +3071,16 @@ def download_backtest():
     main.py backtest`, and also chained onto `rescore` so a fresh daily-
     bar pull is reflected. New weeks appear by dropping another
     sorted_screen <date>.csv into HISTORY_DIR -- nothing here to change."""
+    # analyst_yf's own IC/correlation can be reconstructed for every
+    # archived week (not just weeks going forward) from yfinance's own
+    # dated grade history, already on disk -- see build_backtest's own
+    # docstring.
+    _yf_grade_events = {
+        t: entry.get("upgradesDowngrades") or []
+        for t, entry in _load_json_or_empty(RAW_STATEMENTS_FILE).items()
+    }
     try:
-        result = build_backtest(HISTORY_DIR, DAILY_3MO_HISTORY_FILE, HOURLY_HISTORY_FILE)
+        result = build_backtest(HISTORY_DIR, DAILY_3MO_HISTORY_FILE, HOURLY_HISTORY_FILE, yf_grade_events=_yf_grade_events)
     except Exception as exc:
         print(f"backtest failed: {exc}")
         return
@@ -3475,11 +3697,17 @@ if __name__ == "__main__":
         download_backtest()
     elif mode == "eulerpooleps":
         download_eulerpool_eps()
+    elif mode == "eulerpoolcashflow":
+        download_eulerpool_cashflow()
+    elif mode == "eulerpoolincome":
+        download_eulerpool_income()
     elif mode == "options":
         download_options(force=len(sys.argv) > 2 and sys.argv[2] == "overwrite")
+    elif mode == "l2depth":
+        download_l2_depth(force=len(sys.argv) > 2 and sys.argv[2] == "overwrite")
     else:
         sys.exit(
             f"Unknown mode {mode!r}, expected 'all', 'download', 'recalc' ('rescore'), 'prices', 'form4', "
-            "'xbrl', '13f', 'eulerpool', 'eulerpooleps', 'shortinterest', 'options', 'ibprices', 'ibhprices', 'yfprices', "
-            "'themes', 'recommendations', 'chat', 'symbol', 'simulations', 'target', or 'backtest'"
+            "'xbrl', '13f', 'eulerpool', 'eulerpooleps', 'eulerpoolcashflow', 'eulerpoolincome', 'shortinterest', 'options', 'l2depth', 'ibprices', 'ibhprices', "
+            "'yfprices', 'themes', 'recommendations', 'chat', 'symbol', 'simulations', 'target', or 'backtest'"
         )

@@ -250,6 +250,7 @@ from main import (
     OUTPUT_CSV,
     RATED_FOR_EXTRAS,
     RAW_DATA_FILE,
+    RAW_STATEMENTS_FILE,
     SORTED_SCREEN_CSV,
     SYMBOLS_FILE,
     _ib_refresh_recently_completed,
@@ -270,8 +271,16 @@ from modules.news_sentiment import (
     score_headlines,
     strip_boilerplate,
 )
-from modules.eulerpool import FAIR_VALUE_FILE, FORWARD_EPS_FILE, GRADES_FILE, SHORT_VOLUME_FILE
-from modules.scoring import FACTOR_WEIGHTS, most_recent_completed_trading_day, most_recent_expected_ib_bar_date
+from modules.eulerpool import (
+    CASHFLOW_FILE,
+    FAIR_VALUE_FILE,
+    FORWARD_EPS_FILE,
+    GRADES_FILE,
+    INCOME_STATEMENT_FILE,
+    QUARTERLY_INCOME_STATEMENT_FILE,
+    SHORT_VOLUME_FILE,
+)
+from modules.scoring import FACTOR_WEIGHTS, is_biotech_sector, most_recent_completed_trading_day, most_recent_expected_ib_bar_date
 from modules.sector_groups import EXACT as SECTOR_GROUP_EXACT
 from modules.sec_edgar import FORM4_FILE, THIRTEENF_FILE, THIRTEENF_HOLDERS_FILE, XBRL_FACTS_FILE
 from modules.social_sentiment import SENTIMENT_FILE
@@ -326,6 +335,9 @@ BACKTEST_FILE = os.path.join(OUTPUT_DIR, "backtest.json")
 # (IB01, SGOV, ...) the frontend keeps out of every exposure/long-short
 # figure -- served static, same as the generated files above.
 CASH_FILE = os.path.join(DATA_DIR, "cash.json")
+# See modules/l2_depth.py's own L2_DEPTH_FILE -- same path, served static
+# the same way, for RecommendationsView.tsx's position-sizer modal.
+L2_DEPTH_FILE = os.path.join(IB_DIR, "l2_depth.json")
 # See export_daily_history_on_demand -- a one-off multi-year backtest
 # export, IB-derived like everything else under IB_DIR, but -- unlike
 # every other file in it, which stays gitignored generated output (see
@@ -582,6 +594,42 @@ DATASETS = [
         "run": {"kind": "subprocess", "argv": ["main.py", "eulerpool"]},
     },
     {
+        "id": "eulerpool_cashflow",
+        "path": CASHFLOW_FILE,
+        "label": "Cashflow statements, annual (Eulerpool)",
+        "command": "python main.py eulerpoolcashflow",
+        "notes": "full-replace snapshot (no point-in-time archive, always overwrites with today's figures), confirmed live NOT stale the way Eulerpool's own balance sheet is -- feeds derive.reconcile_price_to_fcf's own 2-way yfinance/Eulerpool blend (fcf_rank), {{out:2026-12-13}}",
+        "network": "Eulerpool",
+        "run": {"kind": "subprocess", "argv": ["main.py", "eulerpoolcashflow"]},
+    },
+    {
+        "id": "eulerpool_income_annual",
+        "path": INCOME_STATEMENT_FILE,
+        "label": "Income statements, annual (Eulerpool)",
+        "command": "python main.py eulerpoolincome",
+        "notes": "full-replace snapshot, confirmed live not stale -- feeds derive.reconcile_sec_fundamentals' own 3rd (Eulerpool) leg for profitMargins/operatingMargins (margin_rank) and derive.fy_diluted_eps_growth's own full-fiscal-year confirming leg for earningsGrowth (earnings_growth_rank), {{out:2026-12-13}}",
+        "network": "Eulerpool",
+        "run": {"kind": "subprocess", "argv": ["main.py", "eulerpoolincome"]},
+    },
+    {
+        "id": "eulerpool_income_quarterly",
+        "path": QUARTERLY_INCOME_STATEMENT_FILE,
+        "label": "Income statements, quarterly (Eulerpool)",
+        "command": "python main.py eulerpoolincome",
+        "notes": "same command as the annual row above (one fetch, both cadences) -- trailing-4-quarter diluted EPS sum feeds derive.reconcile_trailing_eps, now trailingPE's own PRIMARY source whenever yfinance's quarterlyIncomeStmt has no Diluted EPS row at all (confirmed live, the common case as of {{out:2026-12-13}})",
+        "network": "Eulerpool",
+        "run": {"kind": "subprocess", "argv": ["main.py", "eulerpoolincome"]},
+    },
+    {
+        "id": "raw_yf_statements",
+        "path": RAW_STATEMENTS_FILE,
+        "label": "Raw Yahoo Finance statement DataFrames",
+        "command": "python main.py download",
+        "notes": "income_stmt/quarterly_income_stmt/eps_trend/earnings_estimate/earnings_dates/upgrades_downgrades per ticker (modules.IBApp.get_yf_statements) -- feeds epsVolatility, the epsRevision trend, revenueGrowth's cross-check, earnings_surprise/earnings_pead, and (added {{out:2026-12-13}}) analyst_conviction_rank's own yfinance-sourced consensus leg (blended with Eulerpool's). 72h freshness window per ticker (STATEMENTS_FRESH_HOURS), not refetched on every download run",
+        "network": "yfinance",
+        "run": {"kind": "subprocess", "argv": ["main.py", "download"]},
+    },
+    {
         "id": "theme_taxonomy",
         "path": TAXONOMY_FILE,
         "label": "Theme taxonomy",
@@ -665,6 +713,7 @@ STATIC_FILES = {
     "/recommendations.json": RECOMMENDATIONS_FILE,
     "/backtest.json": BACKTEST_FILE,
     "/cash.json": CASH_FILE,
+    "/l2_depth.json": L2_DEPTH_FILE,
     "/ARKK_HOLDINGS.csv": os.path.join(DATA_DIR, "ARKK_HOLDINGS.csv"),
 }
 
@@ -4145,6 +4194,19 @@ def _rec_short_run_up_blocks(row):
     return False
 
 
+# Never short Biotechnology -- explicit instruction, 2026-12-12, after the
+# backtest's ACTUAL (live-rating) model showed Healthcare shorts a
+# consistent ~20pp drag vs. the rest of the short book, and the
+# RECALCULATED (today's-weights) model showed Biotech specifically losing
+# -11% compounded on its own short leg -- see modules/scoring.py's own
+# FACTOR_WEIGHTS comment. Long side untouched (Biotech stays fully scored/
+# longable). Same gate added in RecommendationsView.tsx's
+# biotechBlocksEntry, modules/backtest.py's _biotech_short_blocks, and
+# modules/portfolio_optimizer.py's own copy.
+def _rec_biotech_short_blocks(row):
+    return is_biotech_sector(row.get("sector"))
+
+
 def _rec_daily_move_blocks(row, side):
     z = _to_float(row.get("dailyMoveZ"))
     if z is None:
@@ -4222,6 +4284,8 @@ def _gate_block_reasons(row, side):
     if _rec_low_vol_blocks(row):
         vol = _to_float(row.get("priceVolAnnualized"))
         reasons.append(f"vol {vol:.1%}" if vol is not None else "low vol")
+    if side == "short" and _rec_biotech_short_blocks(row):
+        reasons.append("biotech")
     return reasons
 
 
@@ -4270,7 +4334,11 @@ def _passes_short_gates(row):
     shortGrowthBlocksEntry and modules/portfolio_optimizer.py's own copy.
     The warning-only "⚠ >10%" tag on the page's Revenue growth line is
     unchanged -- still fires on one or both legs above 10%, just never
-    blocks the entry."""
+    blocks the entry.
+
+    Biotechnology ADDED as a short-side gate, 2026-12-12 -- see
+    _rec_biotech_short_blocks' own comment. The one sector-based gate
+    here; long side untouched."""
     if _rec_daily_move_blocks(row, "short"):
         return False
     if _rec_trend_blocks(row, "short"):
@@ -4282,6 +4350,8 @@ def _passes_short_gates(row):
     if _rec_earnings_blocks(row):
         return False
     if _rec_low_vol_blocks(row):
+        return False
+    if _rec_biotech_short_blocks(row):
         return False
     return True
 
@@ -4758,6 +4828,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/api/chat":
             self._handle_chat()
+        elif parsed.path == "/api/gemini-positions-analysis":
+            self._handle_gemini_positions_analysis()
         elif parsed.path == "/api/admin/refresh-ib-daily":
             self._handle_refresh_ib_daily()
         elif parsed.path == "/api/admin/refresh-ib-hourly":
@@ -5293,6 +5365,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_json({"answer": answer})
 
+    def _handle_gemini_positions_analysis(self):
+        """POST /api/gemini-positions-analysis (empty body) -> {"analysis":
+        str} or {"error": str}. Same lazy-import/plain-error convention as
+        _handle_chat above -- a machine without GEMINI_API_KEY set still
+        runs as a normal price-streaming server, only this one endpoint
+        fails. Snapshots positions/prices under `lock` same as _handle_chat."""
+        with lock:
+            live_state = {
+                "positions": dict(positions_by_ticker),
+                "prices": dict(last_price_by_ticker),
+            }
+        try:
+            from modules import gemini_positions
+
+            analysis = gemini_positions.analyze_positions(live_state)
+        except Exception as e:
+            self._send_json({"error": str(e)})
+            return
+        self._send_json({"analysis": analysis})
+
     def _handle_news_article(self, query):
         """Article body for display -- ?ticker=...&articleId=... identifies
         the article. Checks news_bodies_by_id (see NEWS_BODIES_FILE's own
@@ -5517,11 +5609,16 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_scoring_formula(self):
         """GET /api/scoring-formula -> {"factors": [{"key", "label",
         "standardWeight", "financialsWeight", "utilitiesWeight",
-        "growthWeight", "ic", "icObservations",
-        "icByModel": {"Standard"/"Financials"/"Utilities"/
-        "Growth": {"ic", "icObservations"}}}, ...]} -- one row per
-        scoring.FACTOR_WEIGHTS entry, in that dict's insertion order (the
-        Scoring tab renders it as-is, no client-side sort). Weight columns
+        "growthWeight", "biotechWeight", "ic", "icObservations",
+        "icByModel": {"Standard"/"Financials"/"Utilities"/"Growth"/
+        "Biotech": {"ic", "icObservations"}}}, ...]} -- one row per
+        scoring.FACTOR_WEIGHTS entry, sorted alphabetically by label
+        (explicit instruction, 2026-12-13 -- FACTOR_WEIGHTS' own dict
+        order stays as-is, since its comments narrate a long history of
+        "funded by X's own +Npp above/below" moves between adjacent rows
+        that would become nonsensical if the dict itself were reordered;
+        sorting here, in the one place that reads it out for display,
+        gets the alphabetical Scoring tab without disturbing that). Weight columns
         read straight from scoring.FACTOR_WEIGHTS -- the exact dict
         score_rows itself sums over -- rather than hand-copying the
         numbers into this file or the frontend, so the formula columns
@@ -5569,6 +5666,7 @@ class Handler(BaseHTTPRequestHandler):
                 "financialsWeight": financials,
                 "utilitiesWeight": utilities,
                 "growthWeight": growth,
+                "biotechWeight": biotech,
                 "ic": (factor_ic.get(key) or {}).get("ic"),
                 "icT": (factor_ic.get(key) or {}).get("t"),
                 "icObservations": (factor_ic.get(key) or {}).get("n"),
@@ -5585,8 +5683,9 @@ class Handler(BaseHTTPRequestHandler):
                     "icObservations": (factor_ic_monthly.get(key) or {}).get("n"),
                 },
             }
-            for key, (label, standard, financials, utilities, growth) in FACTOR_WEIGHTS.items()
+            for key, (label, standard, financials, utilities, growth, biotech) in FACTOR_WEIGHTS.items()
         ]
+        factors.sort(key=lambda f: f["label"].lower())
         correlation = self._read_backtest_factor_correlation()
         if correlation:
             correlation = {

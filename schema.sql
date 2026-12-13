@@ -7,17 +7,20 @@ CREATE TABLE IF NOT EXISTS assets (
     data   JSONB NOT NULL
 );
 
--- One row per (symbol, provider, date) daily bar. `ohlcv` holds whatever
+-- One row per (symbol, provider, date) daily bar. `data` holds whatever
 -- that provider actually has for the day as a single JSON payload --
 -- IB's is a full {open, high, low, close, volume}; yfinance's own daily
 -- series (price_history.json) is close-only, {close} -- rather than a
 -- fixed set of nullable OHLCV columns that would be mostly empty for one
--- provider or the other. `provider` is e.g. 'ib' or 'yfinance'.
+-- provider or the other. `provider` is e.g. 'ib' or 'yfinance'. Column is
+-- named `data`, not `ohlcv` (confirmed live, 2026-10-28: main.py's
+-- db_save_daily_prices failed against the real table until its INSERT
+-- matched this name).
 CREATE TABLE IF NOT EXISTS prices_daily (
     symbol   TEXT NOT NULL,
     provider TEXT NOT NULL,
     date     DATE NOT NULL,
-    ohlcv    JSONB NOT NULL,
+    data     JSONB NOT NULL,
     PRIMARY KEY (symbol, provider, date)
 );
 
@@ -29,7 +32,7 @@ CREATE TABLE IF NOT EXISTS prices_hourly (
     symbol   TEXT NOT NULL,
     provider TEXT NOT NULL,
     ts       TIMESTAMP NOT NULL,
-    ohlcv    JSONB NOT NULL,
+    data     JSONB NOT NULL,
     PRIMARY KEY (symbol, provider, ts)
 );
 
@@ -49,6 +52,20 @@ CREATE TABLE IF NOT EXISTS sorted_screen_history (
 -- data/output/history/recommendations <date>.json snapshot's own
 -- `candidates` array -- `data` is that candidate's whole entry.
 CREATE TABLE IF NOT EXISTS recommendations_history (
+    date   DATE NOT NULL,
+    symbol TEXT NOT NULL,
+    data   JSONB NOT NULL,
+    PRIMARY KEY (date, symbol)
+);
+
+-- Same shape again, one row per (date, symbol) from data/IB/
+-- option_chain_activity.json (see modules/options.py's
+-- collect_option_chain_activity) -- `data` is that ticker's whole list
+-- of per-contract rows that day (expiry, strike, right, volume,
+-- openInterest, impliedVol), feeding the planned options-sentiment
+-- factor (relative call/put activity, delta put/call ratio, delta IV
+-- skew -- see modules/options.py's own docstring).
+CREATE TABLE IF NOT EXISTS option_chain_activity (
     date   DATE NOT NULL,
     symbol TEXT NOT NULL,
     data   JSONB NOT NULL,

@@ -101,7 +101,11 @@
     "sectors": [
       {
         "industry": "Consumer Electronics",
-        "weight": 1.0
+        "weight": 0.78
+      },
+      {
+        "industry": "Internet Content & Information",
+        "weight": 0.22
       }
     ]
   },
@@ -718,13 +722,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "ADCT",
@@ -1003,6 +1008,20 @@
     ]
   },
   {
+    "symbol": "AER",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Rental & Leasing Services",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "AES",
     "type": "STOCK",
     "currency": "USD",
@@ -1022,13 +1041,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Oil & Gas Equipment & Services",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-18: $4.90 below $5.00 minimum"
   },
   {
     "symbol": "AEVA",
@@ -1260,13 +1280,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Healthcare Facilities",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "AHRT",
@@ -1288,13 +1309,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Software - Infrastructure",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-12-11: $4.98 below $5.00 minimum"
   },
   {
     "symbol": "AIG",
@@ -1514,13 +1536,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "AKTS",
@@ -1817,13 +1840,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Biotechnology",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-18: $4.84 below $5.00 minimum"
   },
   {
     "symbol": "ALMU",
@@ -1831,13 +1855,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Semiconductors",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-21: $4.87 below $5.00 minimum"
   },
   {
     "symbol": "ALNT",
@@ -2155,13 +2180,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Residential",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "AMKR",
@@ -2337,13 +2363,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Specialty",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "AMTB",
@@ -2720,13 +2747,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Hotel & Motel",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "APLS",
@@ -2958,13 +2986,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Office",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "AREN",
@@ -3303,13 +3332,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Specialty Chemicals",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "acquisition 2026-11-30: * Clariant to Buy Ashland in All-Cash Deal"
   },
   {
     "symbol": "ASIC",
@@ -4148,13 +4178,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Specialty Chemicals",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "acquisition 2026-11-30: * AkzoNobel: Shareholders Back All Resolutions Related to All-Share Merger With Axalta"
   },
   {
     "symbol": "AXTI",
@@ -4278,7 +4309,11 @@
     "sectors": [
       {
         "industry": "Banks - Diversified",
-        "weight": 1.0
+        "weight": 0.7
+      },
+      {
+        "industry": "Capital Markets",
+        "weight": 0.3
       }
     ]
   },
@@ -4574,6 +4609,20 @@
   },
   {
     "symbol": "BBW",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Specialty Retail",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "BBWI",
     "type": "STOCK",
     "currency": "USD",
     "market": "SMART",
@@ -5154,13 +5203,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Software - Application",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "acquisition 2026-11-19: Press Release: BILL Agrees to be Acquired by TPG -2-"
   },
   {
     "symbol": "BIO",
@@ -5675,13 +5725,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Diversified",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "BNS",
@@ -6028,13 +6079,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "BRZE",
@@ -6061,6 +6113,20 @@
     "sectors": [
       {
         "industry": "Furnishings, Fixtures & Appliances",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "BSP",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Software - Application",
         "weight": 1.0
       }
     ]
@@ -6198,13 +6264,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Software - Application",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-17: $4.90 below $5.00 minimum"
   },
   {
     "symbol": "BUR",
@@ -6438,13 +6505,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Office",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "BY",
@@ -6480,13 +6548,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Packaged Foods",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-17: $4.95 below $5.00 minimum"
   },
   {
     "symbol": "BYRN",
@@ -6541,7 +6610,11 @@
     "sectors": [
       {
         "industry": "Banks - Diversified",
-        "weight": 1.0
+        "weight": 0.65
+      },
+      {
+        "industry": "Capital Markets",
+        "weight": 0.35
       }
     ]
   },
@@ -6607,13 +6680,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Biotechnology",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-30: $2.39 below $5.00 minimum"
   },
   {
     "symbol": "CAG",
@@ -6719,13 +6793,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Biotechnology",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-23: $1.92 below $5.00 minimum"
   },
   {
     "symbol": "CAR",
@@ -6765,7 +6840,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -6877,7 +6956,11 @@
     "sectors": [
       {
         "industry": "Farm & Heavy Construction Machinery",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Specialty Industrial Machinery",
+        "weight": 0.2
       }
     ]
   },
@@ -6971,13 +7054,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CBLL",
@@ -7041,13 +7125,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Real Estate Services",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CBRL",
@@ -7176,7 +7261,7 @@
     ]
   },
   {
-    "symbol": "CCI",
+    "symbol": "CCEP",
     "type": "STOCK",
     "currency": "USD",
     "market": "SMART",
@@ -7184,10 +7269,25 @@
     "active": 1,
     "sectors": [
       {
-        "industry": "REIT - Specialty",
+        "industry": "Beverages - Non-Alcoholic",
         "weight": 1.0
       }
     ]
+  },
+  {
+    "symbol": "CCI",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 0,
+    "sectors": [
+      {
+        "industry": "REIT - Specialty",
+        "weight": 1.0
+      }
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CCJ",
@@ -7294,13 +7394,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Real Estate - Development",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CCSI",
@@ -7364,13 +7465,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Engineering & Construction",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-21: $4.75 below $5.00 minimum"
   },
   {
     "symbol": "CDNS",
@@ -7392,13 +7494,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Office",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CDRE",
@@ -7907,6 +8010,20 @@
     ]
   },
   {
+    "symbol": "CHYM",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Credit Services",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "CI",
     "type": "STOCK",
     "currency": "USD",
@@ -8229,13 +8346,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Digital Currencies",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-21: $4.89 below $5.00 minimum"
   },
   {
     "symbol": "CLW",
@@ -8790,8 +8908,12 @@
     "active": 1,
     "sectors": [
       {
+        "industry": "Capital Markets",
+        "weight": 0.6
+      },
+      {
         "industry": "Digital Currencies",
-        "weight": 1.0
+        "weight": 0.4
       }
     ]
   },
@@ -8857,13 +8979,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Real Estate Services",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CON",
@@ -9055,7 +9178,11 @@
     "sectors": [
       {
         "industry": "Software - Infrastructure",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Financial Data & Stock Exchanges",
+        "weight": 0.2
       }
     ]
   },
@@ -9191,13 +9318,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Residential",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CR",
@@ -9596,7 +9724,11 @@
     "sectors": [
       {
         "industry": "Communication Equipment",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Software - Infrastructure",
+        "weight": 0.2
       }
     ]
   },
@@ -9606,13 +9738,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Real Estate Services",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CSGS",
@@ -9909,13 +10042,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Healthcare Facilities",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CTRI",
@@ -9969,7 +10103,11 @@
     "sectors": [
       {
         "industry": "Information Technology Services",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Financial Data & Stock Exchanges",
+        "weight": 0.2
       }
     ]
   },
@@ -9993,13 +10131,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Industrial",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CUBI",
@@ -10021,13 +10160,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CURI",
@@ -10063,13 +10203,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Office",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CV",
@@ -10320,13 +10461,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Real Estate Services",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "CWST",
@@ -10802,7 +10944,11 @@
     "sectors": [
       {
         "industry": "Farm & Heavy Construction Machinery",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Credit Services",
+        "weight": 0.2
       }
     ]
   },
@@ -10848,13 +10994,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Office",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "DELL",
@@ -10978,13 +11125,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Healthcare Facilities",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "DHI",
@@ -11018,7 +11166,11 @@
     "sectors": [
       {
         "industry": "Diagnostics & Research",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Biotechnology",
+        "weight": 0.2
       }
     ]
   },
@@ -11175,13 +11327,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Specialty",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "DLTR",
@@ -11304,13 +11457,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Healthcare Facilities",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "DOCN",
@@ -11467,13 +11621,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Hotel & Motel",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "DRI",
@@ -12217,13 +12372,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Residential",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "ELV",
@@ -12549,13 +12705,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Specialty",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "EPRT",
@@ -12563,13 +12720,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "EPSN",
@@ -12613,13 +12771,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Specialty",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "EQNR",
@@ -12833,13 +12992,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Diversified",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "ESS",
@@ -12847,13 +13007,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Residential",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "ESTC",
@@ -12981,7 +13142,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -13293,13 +13458,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Industrial",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "EXTR",
@@ -13644,13 +13810,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "FCX",
@@ -13782,6 +13949,20 @@
     "sectors": [
       {
         "industry": "Biotechnology",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "FER",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Engineering & Construction",
         "weight": 1.0
       }
     ]
@@ -13955,6 +14136,20 @@
     ]
   },
   {
+    "symbol": "FI",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Information Technology Services",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "FIBK",
     "type": "STOCK",
     "currency": "USD",
@@ -13970,6 +14165,20 @@
   },
   {
     "symbol": "FICO",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Software - Application",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "FIG",
     "type": "STOCK",
     "currency": "USD",
     "market": "SMART",
@@ -14042,7 +14251,11 @@
     "sectors": [
       {
         "industry": "Information Technology Services",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Financial Data & Stock Exchanges",
+        "weight": 0.2
       }
     ]
   },
@@ -14216,13 +14429,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Packaged Foods",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-21: $4.91 below $5.00 minimum"
   },
   {
     "symbol": "FLOC",
@@ -14370,13 +14584,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Agricultural Inputs",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-18: $4.99 below $5.00 minimum"
   },
   {
     "symbol": "FMNB",
@@ -14611,7 +14826,7 @@
     ]
   },
   {
-    "symbol": "FR",
+    "symbol": "FPS",
     "type": "STOCK",
     "currency": "USD",
     "market": "SMART",
@@ -14619,10 +14834,25 @@
     "active": 1,
     "sectors": [
       {
-        "industry": "REIT - Industrial",
+        "industry": "Electrical Equipment & Parts",
         "weight": 1.0
       }
     ]
+  },
+  {
+    "symbol": "FR",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 0,
+    "sectors": [
+      {
+        "industry": "REIT - Industrial",
+        "weight": 1.0
+      }
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "FRAF",
@@ -14696,6 +14926,20 @@
     "inactiveReason": "price 2026-11-15: $2.61 below $5.00 minimum"
   },
   {
+    "symbol": "FROG",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Software - Infrastructure",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "FRPH",
     "type": "STOCK",
     "currency": "USD",
@@ -14757,13 +15001,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "FSBC",
@@ -15003,13 +15248,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Broadcasting",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-12-10: $4.95 below $5.00 minimum"
   },
   {
     "symbol": "FUL",
@@ -15116,7 +15362,8 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
+    "inactiveReason": "duplicate share class 2026-11-24: FWONK (same Liberty Media/F1 thesis) is far more liquid (~1.8M vs ~0.16M avg daily volume) and scored a slightly stronger Strong Sell -- kept active instead",
     "sectors": [
       {
         "industry": "Entertainment",
@@ -15386,7 +15633,11 @@
     "sectors": [
       {
         "industry": "Aerospace & Defense",
-        "weight": 1.0
+        "weight": 0.75
+      },
+      {
+        "industry": "Information Technology Services",
+        "weight": 0.25
       }
     ]
   },
@@ -15550,7 +15801,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -15640,6 +15895,20 @@
     ]
   },
   {
+    "symbol": "GFL",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Waste Management",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "GFS",
     "type": "STOCK",
     "currency": "USD",
@@ -15690,8 +15959,20 @@
     "active": 1,
     "sectors": [
       {
-        "industry": "Conglomerates",
-        "weight": 1.0
+        "industry": "Education & Training Services",
+        "weight": 0.4
+      },
+      {
+        "industry": "Auto & Truck Dealerships",
+        "weight": 0.25
+      },
+      {
+        "industry": "Medical Care Facilities",
+        "weight": 0.2
+      },
+      {
+        "industry": "Broadcasting",
+        "weight": 0.15
       }
     ]
   },
@@ -15780,6 +16061,20 @@
     ]
   },
   {
+    "symbol": "GL",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Insurance - Life",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "GLD",
     "type": "STOCK",
     "currency": "USD",
@@ -15807,13 +16102,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Specialty",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "GLRE",
@@ -15867,6 +16163,20 @@
     "sectors": [
       {
         "industry": "Electronic Components",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "GLXY",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Capital Markets",
         "weight": 1.0
       }
     ]
@@ -15951,13 +16261,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Diversified",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "GNRC",
@@ -16234,6 +16545,21 @@
     ]
   },
   {
+    "symbol": "GPRO",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 0,
+    "sectors": [
+      {
+        "industry": "Consumer Electronics",
+        "weight": 1.0
+      }
+    ],
+    "inactiveReason": "price 2026-11-30: $0.53 below $5.00 minimum"
+  },
+  {
     "symbol": "GRAB",
     "type": "STOCK",
     "currency": "USD",
@@ -16305,6 +16631,20 @@
     ]
   },
   {
+    "symbol": "GRMN",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Scientific & Technical Instruments",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "GRND",
     "type": "STOCK",
     "currency": "USD",
@@ -16342,7 +16682,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -16356,7 +16700,11 @@
     "sectors": [
       {
         "industry": "Capital Markets",
-        "weight": 1.0
+        "weight": 0.7
+      },
+      {
+        "industry": "Asset Management",
+        "weight": 0.3
       }
     ]
   },
@@ -16537,13 +16885,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "GVA",
@@ -17132,13 +17481,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Office",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "HL",
@@ -17415,8 +17765,16 @@
     "active": 1,
     "sectors": [
       {
-        "industry": "Conglomerates",
-        "weight": 1.0
+        "industry": "Aerospace & Defense",
+        "weight": 0.5
+      },
+      {
+        "industry": "Specialty Industrial Machinery",
+        "weight": 0.3
+      },
+      {
+        "industry": "Building Products & Equipment",
+        "weight": 0.2
       }
     ]
   },
@@ -17430,7 +17788,11 @@
     "sectors": [
       {
         "industry": "Capital Markets",
-        "weight": 1.0
+        "weight": 0.85
+      },
+      {
+        "industry": "Digital Currencies",
+        "weight": 0.15
       }
     ]
   },
@@ -17510,13 +17872,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Office",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "HPQ",
@@ -17566,13 +17929,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Healthcare Facilities",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "HRB",
@@ -17720,13 +18084,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Hotel & Motel",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "HSTM",
@@ -18204,7 +18569,11 @@
     "sectors": [
       {
         "industry": "Information Technology Services",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Software - Infrastructure",
+        "weight": 0.2
       }
     ]
   },
@@ -18242,13 +18611,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Biotechnology",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-12-08: $4.98 below $5.00 minimum"
   },
   {
     "symbol": "IBTA",
@@ -18274,7 +18644,11 @@
     "sectors": [
       {
         "industry": "Financial Data & Stock Exchanges",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Mortgage Finance",
+        "weight": 0.2
       }
     ]
   },
@@ -18530,13 +18904,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Industrial",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "IKT",
@@ -18889,13 +19264,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Biotechnology",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "acquisition 2026-11-24: Sanofi to Buy Insmed for $41.0 Billion -- 2nd Update"
   },
   {
     "symbol": "INSP",
@@ -19001,13 +19377,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Residential",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "INVX",
@@ -19211,13 +19588,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Specialty",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "IRMD",
@@ -19253,13 +19631,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Residential",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "IRTC",
@@ -19450,13 +19829,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "IVV",
@@ -19695,7 +20075,11 @@
     "sectors": [
       {
         "industry": "Capital Markets",
-        "weight": 1.0
+        "weight": 0.95
+      },
+      {
+        "industry": "Oil & Gas E&P",
+        "weight": 0.05
       }
     ]
   },
@@ -19761,10 +20145,25 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Real Estate Services",
+        "weight": 1.0
+      }
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
+  },
+  {
+    "symbol": "JMKE",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Restaurants",
         "weight": 1.0
       }
     ]
@@ -19807,14 +20206,15 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Aerospace & Defense",
         "weight": 1.0
       }
     ],
-    "sector": "Aerospace & Defense"
+    "sector": "Aerospace & Defense",
+    "inactiveReason": "price 2026-11-17: $4.72 below $5.00 minimum"
   },
   {
     "symbol": "JOE",
@@ -19854,7 +20254,11 @@
     "sectors": [
       {
         "industry": "Banks - Diversified",
-        "weight": 1.0
+        "weight": 0.65
+      },
+      {
+        "industry": "Capital Markets",
+        "weight": 0.35
       }
     ]
   },
@@ -19896,6 +20300,20 @@
     "sectors": [
       {
         "industry": "Medical Care Facilities",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "K",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Packaged Foods",
         "weight": 1.0
       }
     ]
@@ -19966,7 +20384,11 @@
     "sectors": [
       {
         "industry": "Engineering & Construction",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Chemicals",
+        "weight": 0.2
       }
     ]
   },
@@ -20186,13 +20608,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "KINS",
@@ -20410,13 +20833,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Oil & Gas Midstream",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "acquisition 2026-11-30: * Targa to Acquire Kinetik in Immediately Accretive Cash and Stk Transaction Valued at About $13.3B >KNTK"
   },
   {
     "symbol": "KNX",
@@ -20538,13 +20962,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Office",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "KREF",
@@ -20566,13 +20991,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "KRMD",
@@ -20724,7 +21150,11 @@
     "sectors": [
       {
         "industry": "Aerospace & Defense",
-        "weight": 1.0
+        "weight": 0.7
+      },
+      {
+        "industry": "Communication Equipment",
+        "weight": 0.3
       }
     ]
   },
@@ -20767,6 +21197,20 @@
     "sectors": [
       {
         "industry": "Household & Personal Products",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "KVYO",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Software - Application",
         "weight": 1.0
       }
     ]
@@ -20823,7 +21267,19 @@
     "sectors": [
       {
         "industry": "Insurance - Property & Casualty",
-        "weight": 1.0
+        "weight": 0.7
+      },
+      {
+        "industry": "Oil & Gas Midstream",
+        "weight": 0.1
+      },
+      {
+        "industry": "Lodging",
+        "weight": 0.1
+      },
+      {
+        "industry": "Packaging & Containers",
+        "weight": 0.1
       }
     ]
   },
@@ -20889,13 +21345,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Specialty",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "LAND",
@@ -21492,13 +21949,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Travel Services",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "acquisition 2026-11-30: Press Release: Lindblad Expeditions Announces Agreement to be Acquired by Advance"
   },
   {
     "symbol": "LION",
@@ -22014,13 +22472,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Healthcare Facilities",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "LTH",
@@ -22211,13 +22670,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Industrial",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "LXU",
@@ -22256,8 +22716,12 @@
     "active": 1,
     "sectors": [
       {
+        "industry": "Travel Services",
+        "weight": 0.9
+      },
+      {
         "industry": "Software - Application",
-        "weight": 1.0
+        "weight": 0.1
       }
     ]
   },
@@ -22285,7 +22749,11 @@
     "sectors": [
       {
         "industry": "Entertainment",
-        "weight": 1.0
+        "weight": 0.7
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.3
       }
     ]
   },
@@ -22366,13 +22834,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Residential",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "MAC",
@@ -22380,13 +22849,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "MAGN",
@@ -22492,13 +22962,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Digital Currencies",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-12-07: $4.75 below $5.00 minimum"
   },
   {
     "symbol": "MAS",
@@ -22594,7 +23065,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -22818,7 +23293,11 @@
     "sectors": [
       {
         "industry": "Financial Data & Stock Exchanges",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Consulting Services",
+        "weight": 0.2
       }
     ]
   },
@@ -23068,10 +23547,25 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Electronic Components",
+        "weight": 1.0
+      }
+    ],
+    "inactiveReason": "price 2026-12-10: $4.32 below $5.00 minimum"
+  },
+  {
+    "symbol": "MELI",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Internet Retail",
         "weight": 1.0
       }
     ]
@@ -23437,8 +23931,12 @@
     "active": 1,
     "sectors": [
       {
-        "industry": "Insurance - Property & Casualty",
-        "weight": 1.0
+        "industry": "Insurance - Specialty",
+        "weight": 0.7
+      },
+      {
+        "industry": "Specialty Industrial Machinery",
+        "weight": 0.3
       }
     ]
   },
@@ -23613,8 +24111,16 @@
     "active": 1,
     "sectors": [
       {
-        "industry": "Conglomerates",
-        "weight": 1.0
+        "industry": "Specialty Industrial Machinery",
+        "weight": 0.45
+      },
+      {
+        "industry": "Electronic Components",
+        "weight": 0.35
+      },
+      {
+        "industry": "Household & Personal Products",
+        "weight": 0.2
       }
     ]
   },
@@ -23751,13 +24257,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Auto Parts",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "acquisition 2026-12-07: Samsung Nears $15 Billion Acquisition Of Modexus; Stock Soars 50% -- IBD"
   },
   {
     "symbol": "MOGA",
@@ -24085,7 +24592,11 @@
     "sectors": [
       {
         "industry": "Capital Markets",
-        "weight": 1.0
+        "weight": 0.55
+      },
+      {
+        "industry": "Asset Management",
+        "weight": 0.45
       }
     ]
   },
@@ -24155,7 +24666,15 @@
     "sectors": [
       {
         "industry": "Software - Infrastructure",
-        "weight": 1.0
+        "weight": 0.65
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.25
+      },
+      {
+        "industry": "Electronic Gaming & Multimedia",
+        "weight": 0.1
       }
     ]
   },
@@ -24243,6 +24762,24 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
+      }
+    ]
+  },
+  {
+    "symbol": "MTD",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Scientific & Technical Instruments",
         "weight": 1.0
       }
     ]
@@ -24807,7 +25344,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -25181,13 +25722,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Gold",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-12-10: $4.80 below $5.00 minimum"
   },
   {
     "symbol": "NGNE",
@@ -25265,13 +25807,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Healthcare Facilities",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "NI",
@@ -25462,13 +26005,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Real Estate Services",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "NN",
@@ -25533,13 +26077,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "NNOX",
@@ -25841,13 +26386,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Railroads",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "acquisition 2026-11-17: Union Pacific Chief's Remarks Put Merger With Norfolk at Risk -- WSJ"
   },
   {
     "symbol": "NSIT",
@@ -26009,13 +26555,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "NU",
@@ -26271,7 +26818,7 @@
     ]
   },
   {
-    "symbol": "NWE",
+    "symbol": "HZN",
     "type": "STOCK",
     "currency": "USD",
     "market": "SMART",
@@ -26500,13 +27047,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "OABI",
@@ -26607,6 +27155,20 @@
     ]
   },
   {
+    "symbol": "ODD",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Household & Personal Products",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "ODFL",
     "type": "STOCK",
     "currency": "USD",
@@ -26700,7 +27262,11 @@
     "sectors": [
       {
         "industry": "Utilities - Regulated Gas",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Oil & Gas Midstream",
+        "weight": 0.2
       }
     ]
   },
@@ -26710,13 +27276,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Healthcare Facilities",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "OI",
@@ -27257,7 +27824,11 @@
     "sectors": [
       {
         "industry": "Software - Infrastructure",
-        "weight": 1.0
+        "weight": 0.7
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.3
       }
     ]
   },
@@ -27494,8 +28065,16 @@
     "active": 1,
     "sectors": [
       {
-        "industry": "Conglomerates",
-        "weight": 1.0
+        "industry": "Utilities - Regulated Electric",
+        "weight": 0.4
+      },
+      {
+        "industry": "Specialty Industrial Machinery",
+        "weight": 0.3
+      },
+      {
+        "industry": "Packaging & Containers",
+        "weight": 0.3
       }
     ]
   },
@@ -27519,13 +28098,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Specialty",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "OVBC",
@@ -27773,6 +28353,21 @@
         "weight": 1.0
       }
     ]
+  },
+  {
+    "symbol": "PARA",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 0,
+    "sectors": [
+      {
+        "industry": "Entertainment",
+        "weight": 1.0
+      }
+    ],
+    "inactiveReason": "price 2026-11-30: $2.45 below $5.00 minimum"
   },
   {
     "symbol": "PARR",
@@ -28036,7 +28631,11 @@
     "sectors": [
       {
         "industry": "Utilities - Regulated Electric",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Oil & Gas Midstream",
+        "weight": 0.2
       }
     ]
   },
@@ -28204,13 +28803,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Office",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "PDYN",
@@ -28233,13 +28833,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Hotel & Motel",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "PEBK",
@@ -28275,13 +28876,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "PEG",
@@ -28584,13 +29186,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Biotechnology",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-21: $4.66 below $5.00 minimum"
   },
   {
     "symbol": "PHIN",
@@ -28686,7 +29289,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -28724,13 +29331,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Hotel & Motel",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "PKBK",
@@ -28858,13 +29466,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Industrial",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "PLMR",
@@ -29403,7 +30012,11 @@
     "sectors": [
       {
         "industry": "Insurance - Property & Casualty",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.2
       }
     ]
   },
@@ -29652,13 +30265,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Industrial",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "PSEC",
@@ -29866,13 +30480,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Leisure",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-21: $4.98 below $5.00 minimum"
   },
   {
     "symbol": "PUBM",
@@ -30114,6 +30729,20 @@
     ]
   },
   {
+    "symbol": "QNT",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Computer Hardware",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "QQQ",
     "type": "ETF",
     "currency": "USD",
@@ -30234,10 +30863,25 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Computer Hardware",
+        "weight": 1.0
+      }
+    ],
+    "inactiveReason": "price 2026-11-19: $4.88 below $5.00 minimum"
+  },
+  {
+    "symbol": "QVCG",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Specialty Retail",
         "weight": 1.0
       }
     ]
@@ -30407,7 +31051,11 @@
     "sectors": [
       {
         "industry": "Electronic Gaming & Multimedia",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -30548,7 +31196,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -30628,13 +31280,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Real Estate Services",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "REFI",
@@ -30656,13 +31309,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "REGN",
@@ -30768,13 +31422,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Industrial",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "REZI",
@@ -30972,13 +31627,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Hotel & Motel",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "RICK",
@@ -31168,13 +31824,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Hotel & Motel",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "RM",
@@ -31396,7 +32053,11 @@
     "sectors": [
       {
         "industry": "Specialty Industrial Machinery",
-        "weight": 1.0
+        "weight": 0.75
+      },
+      {
+        "industry": "Software - Infrastructure",
+        "weight": 0.25
       }
     ]
   },
@@ -31689,13 +32350,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Internet Content & Information",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-18: $4.92 below $5.00 minimum"
   },
   {
     "symbol": "RUN",
@@ -31763,6 +32425,20 @@
     "sectors": [
       {
         "industry": "Banks - Regional",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "RVTY",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Diagnostics & Research",
         "weight": 1.0
       }
     ]
@@ -31882,13 +32558,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Specialty",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "RYTM",
@@ -32245,13 +32922,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Healthcare Facilities",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "SBSI",
@@ -32439,7 +33117,15 @@
     "sectors": [
       {
         "industry": "Internet Retail",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Financial Data & Stock Exchanges",
+        "weight": 0.2
+      },
+      {
+        "industry": "Electronic Gaming & Multimedia",
+        "weight": 0.2
       }
     ]
   },
@@ -32466,8 +33152,16 @@
     "active": 1,
     "sectors": [
       {
-        "industry": "Conglomerates",
-        "weight": 1.0
+        "industry": "Farm Products",
+        "weight": 0.5
+      },
+      {
+        "industry": "Marine Shipping",
+        "weight": 0.3
+      },
+      {
+        "industry": "Utilities - Independent Power Producers",
+        "weight": 0.2
       }
     ]
   },
@@ -32901,13 +33595,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Hotel & Motel",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "SHOO",
@@ -32933,7 +33628,11 @@
     "sectors": [
       {
         "industry": "Software - Application",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Credit Services",
+        "weight": 0.4
       }
     ]
   },
@@ -33161,13 +33860,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "SKWD",
@@ -33338,13 +34038,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Office",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "SLGN",
@@ -33500,13 +34201,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Industrial",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "SMBC",
@@ -33697,13 +34399,18 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-23: $4.92 below $5.00 minimum"
   },
   {
     "symbol": "SNBR",
@@ -34000,7 +34707,15 @@
     "sectors": [
       {
         "industry": "Consumer Electronics",
-        "weight": 1.0
+        "weight": 0.35
+      },
+      {
+        "industry": "Electronic Gaming & Multimedia",
+        "weight": 0.35
+      },
+      {
+        "industry": "Entertainment",
+        "weight": 0.3
       }
     ]
   },
@@ -34042,6 +34757,35 @@
     ]
   },
   {
+    "symbol": "SPCE",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 0,
+    "sectors": [
+      {
+        "industry": "Aerospace & Defense",
+        "weight": 1.0
+      }
+    ],
+    "inactiveReason": "price 2026-11-30: $1.15 below $5.00 minimum"
+  },
+  {
+    "symbol": "SPCX",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Aerospace & Defense",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "SPFI",
     "type": "STOCK",
     "currency": "USD",
@@ -34061,13 +34805,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "SPGI",
@@ -34079,7 +34824,11 @@
     "sectors": [
       {
         "industry": "Financial Data & Stock Exchanges",
-        "weight": 1.0
+        "weight": 0.8
+      },
+      {
+        "industry": "Consulting Services",
+        "weight": 0.2
       }
     ]
   },
@@ -34149,7 +34898,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -34484,13 +35237,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Industrial",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "STBA",
@@ -34747,6 +35501,21 @@
     ]
   },
   {
+    "symbol": "STUB",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 0,
+    "sectors": [
+      {
+        "industry": "Internet Content & Information",
+        "weight": 1.0
+      }
+    ],
+    "inactiveReason": "price 2026-12-03: $4.90 below $5.00 minimum"
+  },
+  {
     "symbol": "STWD",
     "type": "STOCK",
     "currency": "USD",
@@ -34808,13 +35577,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Residential",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "SUN",
@@ -34864,13 +35634,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Hotel & Motel",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "SVCO",
@@ -35078,6 +35849,20 @@
     "sectors": [
       {
         "industry": "Medical Devices",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "SYM",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Specialty Industrial Machinery",
         "weight": 1.0
       }
     ]
@@ -35554,13 +36339,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Biotechnology",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "acquisition 2026-12-02: Press Release: Merck KGaA, Darmstadt, Germany, Completes US$ 11.3 Billion Acquisition of Bio-Techne"
   },
   {
     "symbol": "TECX",
@@ -35572,6 +36358,20 @@
     "sectors": [
       {
         "industry": "Biotechnology",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "TEL",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Electronic Components",
         "weight": 1.0
       }
     ]
@@ -35628,6 +36428,20 @@
     "sectors": [
       {
         "industry": "Biotechnology",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "TEVA",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Drug Manufacturers - Specialty & Generic",
         "weight": 1.0
       }
     ]
@@ -35972,6 +36786,20 @@
     "sectors": [
       {
         "industry": "Drug Manufacturers - Specialty & Generic",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "TKO",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Entertainment",
         "weight": 1.0
       }
     ]
@@ -36439,6 +37267,20 @@
     ]
   },
   {
+    "symbol": "TRI",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Specialty Business Services",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "TRIP",
     "type": "STOCK",
     "currency": "USD",
@@ -36500,13 +37342,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Industrial",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "TRNS",
@@ -36803,6 +37646,20 @@
     ]
   },
   {
+    "symbol": "TTAN",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Software - Application",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "TTC",
     "type": "STOCK",
     "currency": "USD",
@@ -36914,7 +37771,11 @@
     "sectors": [
       {
         "industry": "Electronic Gaming & Multimedia",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -37238,8 +38099,16 @@
     "active": 1,
     "sectors": [
       {
-        "industry": "Software - Application",
-        "weight": 1.0
+        "industry": "Travel Services",
+        "weight": 0.55
+      },
+      {
+        "industry": "Internet Retail",
+        "weight": 0.35
+      },
+      {
+        "industry": "Integrated Freight & Logistics",
+        "weight": 0.1
       }
     ]
   },
@@ -37299,13 +38168,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Residential",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "UE",
@@ -37313,13 +38183,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Retail",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "UEC",
@@ -37490,6 +38361,20 @@
     ]
   },
   {
+    "symbol": "ULS",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Specialty Business Services",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "ULTA",
     "type": "STOCK",
     "currency": "USD",
@@ -37523,13 +38408,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Residential",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "UNB",
@@ -37551,13 +38437,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Specialty Business Services",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "acquisition 2026-12-03: Cintas Defends Plans to Acquire UniFirst"
   },
   {
     "symbol": "UNFI",
@@ -37718,7 +38605,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -37991,13 +38882,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Uranium",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-21: $4.96 below $5.00 minimum"
   },
   {
     "symbol": "UVE",
@@ -38343,13 +39235,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Diversified",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "VICR",
@@ -38557,8 +39450,12 @@
     "active": 1,
     "sectors": [
       {
-        "industry": "Conglomerates",
-        "weight": 1.0
+        "industry": "Building Products & Equipment",
+        "weight": 0.7
+      },
+      {
+        "industry": "Farm & Heavy Construction Machinery",
+        "weight": 0.3
       }
     ]
   },
@@ -38582,13 +39479,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Office",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "VO",
@@ -38986,13 +39884,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Healthcare Facilities",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "VTRS",
@@ -39314,6 +40213,20 @@
     ]
   },
   {
+    "symbol": "WCN",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Waste Management",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "WD",
     "type": "STOCK",
     "currency": "USD",
@@ -39403,13 +40316,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Healthcare Facilities",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "WEN",
@@ -39860,13 +40774,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Diversified",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "WRB",
@@ -40193,6 +41108,20 @@
     "inactiveReason": "price 2026-11-15: $3.15 below $5.00 minimum"
   },
   {
+    "symbol": "WW",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Personal Services",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
     "symbol": "WWD",
     "type": "STOCK",
     "currency": "USD",
@@ -40226,13 +41155,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Specialty",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "WYFI",
@@ -40324,13 +41254,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "REIT - Hotel & Motel",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "sector deactivation 2026-11-28: all Real Estate (REIT + Real Estate Services/Development/Diversified) tickers excluded from the universe"
   },
   {
     "symbol": "XLE",
@@ -40632,8 +41563,12 @@
     "active": 1,
     "sectors": [
       {
+        "industry": "Credit Services",
+        "weight": 0.65
+      },
+      {
         "industry": "Software - Infrastructure",
-        "weight": 1.0
+        "weight": 0.35
       }
     ]
   },
@@ -40661,7 +41596,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -40727,13 +41666,14 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
     "sectors": [
       {
         "industry": "Aerospace & Defense",
         "weight": 1.0
       }
-    ]
+    ],
+    "inactiveReason": "price 2026-11-18: $3.78 below $5.00 minimum"
   },
   {
     "symbol": "YUM",
@@ -40759,7 +41699,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -40847,7 +41791,11 @@
     "sectors": [
       {
         "industry": "Internet Content & Information",
-        "weight": 1.0
+        "weight": 0.6
+      },
+      {
+        "industry": "Software - Application",
+        "weight": 0.4
       }
     ]
   },
@@ -40915,7 +41863,8 @@
     "currency": "USD",
     "market": "SMART",
     "country": "US",
-    "active": 1,
+    "active": 0,
+    "inactiveReason": "acquisition 2026-11-23: being acquired by CrowdStrike",
     "sectors": [
       {
         "industry": "Software - Infrastructure",
@@ -41017,6 +41966,216 @@
     "sectors": [
       {
         "industry": "Biotechnology",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "BRK B",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Insurance - Diversified",
+        "weight": 0.8
+      },
+      {
+        "industry": "Railroads",
+        "weight": 0.2
+      }
+    ]
+  },
+  {
+    "symbol": "BN",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Asset Management",
+        "weight": 0.8
+      },
+      {
+        "industry": "Insurance - Diversified",
+        "weight": 0.2
+      }
+    ]
+  },
+  {
+    "symbol": "IEP",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 0,
+    "sectors": [
+      {
+        "industry": "Oil & Gas Refining & Marketing",
+        "weight": 0.8
+      },
+      {
+        "industry": "Auto Parts",
+        "weight": 0.2
+      }
+    ],
+    "inactiveReason": "price 2026-11-18: $2.82 below $5.00 minimum"
+  },
+  {
+    "symbol": "ANT",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Software - Infrastructure",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "KLAR",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Credit Services",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "GEMI",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 0,
+    "sectors": [
+      {
+        "industry": "Financial Data & Stock Exchanges",
+        "weight": 1.0
+      }
+    ],
+    "inactiveReason": "price 2026-12-07: $1.54 below $5.00 minimum"
+  },
+  {
+    "symbol": "FIGR",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Credit Services",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "SAIL",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Software - Infrastructure",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "CAI",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Diagnostics & Research",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "SARO",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Aerospace & Defense",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "TBBB",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Grocery Stores",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "AMTM",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Specialty Business Services",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "BGSI",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Specialty Business Services",
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "symbol": "NCNO",
+    "type": "STOCK",
+    "currency": "USD",
+    "market": "SMART",
+    "country": "US",
+    "active": 1,
+    "sectors": [
+      {
+        "industry": "Software - Application",
         "weight": 1.0
       }
     ]
